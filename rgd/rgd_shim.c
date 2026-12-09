@@ -325,7 +325,9 @@ static void forward_update(const rg_update_t* u) {
     if (!m) m = man_find(g_man_last);   /* fallback: newest cached maneuver */
     if (!m) return;
     int next_aa = -1;
-    const rg_maneuver_t* nx = man_find(g_man_cur + 1);   /* the "then..." maneuver */
+    const rg_maneuver_t* nx = 0;                          /* the "then..." maneuver = 2nd entry of the ManeuverList */
+    if (u->maneuver_list_n >= 2) nx = man_find((int)u->maneuver_list[1]);
+    else                         nx = man_find(g_man_cur + 1);   /* fallback if the 0x0D list had <2 entries */
     if (nx) { int e2; next_aa = rgd_apple_to_aa_type(nx->type, nx->driving_side, &e2); }
     const char* road = u->road[0] ? u->road : (m->after_road[0] ? m->after_road : m->desc);
     emit_maneuver(m, (long)u->dist_to_maneuver, road, next_aa);
@@ -608,9 +610,13 @@ static void handle_incoming(const unsigned char* data, int len, const char* src)
     else if (mid == IAP2_MSG_AUTH_SUCCEEDED) { g_auth_done = 1; shim_log("%s 0xAA05 AuthSucceeded", src); }
     else if (mid == IAP2_MSG_RG_MANEUVER) { g_got_520x = 1;
             if (opt("CP_RGD_DUMP", 0)) dump_tlvs("5202", pl, pn);
-            rg_maneuver_t m; if (rgd_parse_maneuver(pl, pn, &m)) {
-            shim_log("%s 0x5202 maneuver idx=%u type=%u dist=%u side=%u road='%s' desc='%s'", src, m.index, m.type, m.dist_between, m.driving_side, m.after_road, m.desc);
-            forward_maneuver(&m); } }
+            rg_maneuver_t ms[RG_MAX_MANEUVER_LIST];                     /* a 0x5202 frame may carry several maneuvers */
+            int cnt = rgd_parse_maneuver(pl, pn, ms, RG_MAX_MANEUVER_LIST);
+            for (int i = 0; i < cnt; i++) {
+                shim_log("%s 0x5202[%d/%d] idx=%u type=%u dist=%u side=%u road='%s' desc='%s'", src, i, cnt,
+                         ms[i].index, ms[i].type, ms[i].dist_between, ms[i].driving_side, ms[i].after_road, ms[i].desc);
+                forward_maneuver(&ms[i]);
+            } }
     else if (mid == IAP2_MSG_RG_UPDATE) { g_got_520x = 1;
             if (opt("CP_RGD_DUMP", 0)) dump_tlvs("5201", pl, pn);
             rg_update_t u; if (rgd_parse_update(pl, pn, &u)) {

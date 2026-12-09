@@ -154,7 +154,14 @@ int rgd_parse_update(const uint8_t* p, size_t n, rg_update_t* out) {
             case 0x0004: cpstr(out->dest, sizeof(out->dest), v, vl); break;
             case 0x000A: if (vl >= 4) out->dist_to_maneuver = rbe32(v); break;
             case 0x000C: if (vl >= 1) out->dist_units = v[0]; break;
-            case 0x000D: if (vl >= 2) out->cur_maneuver_idx = rbe16(v); break;
+            case 0x000D: {   /* full ManeuverList: ordered u16 indices, [0]=current, [1]="then..." */
+                size_t k = 0;
+                out->maneuver_list_n = 0;
+                while (k + 2 <= vl && out->maneuver_list_n < RG_MAX_MANEUVER_LIST) {
+                    out->maneuver_list[out->maneuver_list_n++] = rbe16(v + k); k += 2;
+                }
+                if (out->maneuver_list_n > 0) out->cur_maneuver_idx = out->maneuver_list[0];
+            } break;
             case 0x000E: if (vl >= 2) out->maneuver_count = rbe16(v); break;
             case 0x0013: cpstr(out->source, sizeof(out->source), v, vl); break;
             default: break;
@@ -165,31 +172,42 @@ int rgd_parse_update(const uint8_t* p, size_t n, rg_update_t* out) {
     return walked;
 }
 
-int rgd_parse_maneuver(const uint8_t* p, size_t n, rg_maneuver_t* out) {
-    memset(out, 0, sizeof(*out));
-    int have_index = 0, have_exit = 0, walked = 0;
+/* A single 0x5202 frame can carry SEVERAL maneuvers, each introduced by its own 0x0001 (ManeuverIndex). Split on
+ * every 0x0001 into out[0..max_out-1] so a multi-maneuver frame is cached intact (not overwritten into one slot).
+ * Returns the number of maneuvers parsed (0 = none/malformed). */
+int rgd_parse_maneuver(const uint8_t* p, size_t n, rg_maneuver_t* out, int max_out) {
+    if (!out || max_out <= 0) return 0;
+    int count = 0, have_exit = 0;
+    rg_maneuver_t* cur = 0;
     while (n >= 4) {
         size_t tlen = rbe16(p); if (tlen < 4 || tlen > n) return 0;
         uint16_t id = rbe16(p + 2); const uint8_t* v = p + 4; size_t vl = tlen - 4;
-        switch (id) {
-            case 0x0001: if (vl >= 2) { out->index = rbe16(v); have_index = 1; } break;
-            case 0x0002: cpstr(out->desc, sizeof(out->desc), v, vl); break;
-            case 0x0003: if (vl >= 1) out->type = v[0]; break;
-            case 0x0004: cpstr(out->after_road, sizeof(out->after_road), v, vl); break;
-            case 0x0005: if (vl >= 4) out->dist_between = rbe32(v); break;
-            case 0x0007: if (vl >= 1) out->dist_units = v[0]; break;
-            case 0x0008: if (vl >= 1) out->driving_side = v[0]; break;
-            case 0x0009: if (vl >= 1) out->junction_type = v[0]; break;
-            case 0x000A: { size_t k = 0; while (k + 2 <= vl && out->angle_n < RG_MAX_ANGLES) {
-                              out->angles[out->angle_n++] = (int16_t)rbe16(v + k); k += 2; } } break;
-            case 0x000B: if (vl >= 2) { out->exit_angle = (int16_t)rbe16(v); have_exit = 1; } break;
-            default: break;
+        if (id == 0x0001) {                                 /* ManeuverIndex -> start a new maneuver */
+            if (cur && !have_exit) cur->exit_angle = 1000;  /* finalize the previous one */
+            if (count >= max_out) break;
+            cur = &out[count++];
+            memset(cur, 0, sizeof(*cur));
+            cur->have = 1; have_exit = 0;
+            if (vl >= 2) cur->index = rbe16(v);
+        } else if (cur) {
+            switch (id) {
+                case 0x0002: cpstr(cur->desc, sizeof(cur->desc), v, vl); break;
+                case 0x0003: if (vl >= 1) cur->type = v[0]; break;
+                case 0x0004: cpstr(cur->after_road, sizeof(cur->after_road), v, vl); break;
+                case 0x0005: if (vl >= 4) cur->dist_between = rbe32(v); break;
+                case 0x0007: if (vl >= 1) cur->dist_units = v[0]; break;
+                case 0x0008: if (vl >= 1) cur->driving_side = v[0]; break;
+                case 0x0009: if (vl >= 1) cur->junction_type = v[0]; break;
+                case 0x000A: { size_t k = 0; while (k + 2 <= vl && cur->angle_n < RG_MAX_ANGLES) {
+                                  cur->angles[cur->angle_n++] = (int16_t)rbe16(v + k); k += 2; } } break;
+                case 0x000B: if (vl >= 2) { cur->exit_angle = (int16_t)rbe16(v); have_exit = 1; } break;
+                default: break;
+            }
         }
-        p += tlen; n -= tlen; walked = 1;
+        p += tlen; n -= tlen;
     }
-    if (have_index && !have_exit) out->exit_angle = 1000;   /* sentinel: unknown exit angle */
-    out->have = walked;
-    return walked;
+    if (cur && !have_exit) cur->exit_angle = 1000;   /* sentinel: unknown exit angle on the last maneuver */
+    return count;
 }
 
 int rgd_parse_lane(const uint8_t* p, size_t n, rg_laneinfo_t* out) {

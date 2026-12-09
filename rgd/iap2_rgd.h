@@ -53,6 +53,7 @@
 #define RG_ROAD_MAX 128
 #define RG_MAX_LANES 8
 #define RG_MAX_ANGLES 8
+#define RG_MAX_MANEUVER_LIST 8
 
 typedef struct {
     int      have;
@@ -63,7 +64,9 @@ typedef struct {
     uint32_t dist_to_maneuver; /* 0x0A */
     uint8_t  dist_units;       /* 0x0C DistToManeuverUnits */
     uint16_t maneuver_count;   /* 0x0E */
-    uint16_t cur_maneuver_idx; /* first of 0x0D ManeuverList (current) */
+    uint16_t cur_maneuver_idx; /* first entry of 0x0D ManeuverList (current maneuver) */
+    int      maneuver_list_n;  /* number of entries parsed from 0x0D */
+    uint16_t maneuver_list[RG_MAX_MANEUVER_LIST]; /* full 0x0D ManeuverList, ordered: [0]=current, [1]="then..." */
     char     source[64];       /* 0x13 SourceName */
 } rg_update_t;
 
@@ -128,9 +131,11 @@ int iap2_frame_parse(const uint8_t* buf, size_t n, uint16_t* msgid, const uint8_
 /* TLV iterator: find id in a params buffer; returns pointer to value + sets *vlen, or NULL. */
 const uint8_t* iap2_tlv_find(const uint8_t* params, size_t n, uint16_t id, size_t* vlen);
 
-/* Parsers (payload = params after the 6-byte 40 40 header). Return 1 ok, 0 malformed. */
+/* Parsers (payload = params after the 6-byte 40 40 header). rgd_parse_update/lane return 1 ok, 0 malformed.
+ * rgd_parse_maneuver parses ALL maneuvers in a 0x5202 frame (one per 0x0001 ManeuverIndex) into out[0..max_out-1]
+ * and returns the number parsed (0 = none/malformed). A single frame can carry several upcoming maneuvers. */
 int rgd_parse_update(const uint8_t* params, size_t n, rg_update_t* out);
-int rgd_parse_maneuver(const uint8_t* params, size_t n, rg_maneuver_t* out);
+int rgd_parse_maneuver(const uint8_t* params, size_t n, rg_maneuver_t* out, int max_out);
 int rgd_parse_lane(const uint8_t* params, size_t n, rg_laneinfo_t* out);
 
 /* Apple CPManeuverType (0..53) + driving side (0 = right-hand traffic, 1 = left-hand) -> Android Auto Maneuver.TYPE_*,
