@@ -152,7 +152,7 @@ int rgd_parse_update(const uint8_t* p, size_t n, rg_update_t* out) {
             case 0x0002: if (vl >= 1) out->maneuver_state = v[0]; break;
             case 0x0003: cpstr(out->road, sizeof(out->road), v, vl); break;
             case 0x0004: cpstr(out->dest, sizeof(out->dest), v, vl); break;
-            case 0x000A: if (vl >= 4) out->dist_to_maneuver = rbe32(v); break;
+            case 0x000A: if (vl >= 4) { out->dist_to_maneuver = rbe32(v); out->present |= RG_HAS_DIST; } break;
             case 0x000C: if (vl >= 1) out->dist_units = v[0]; break;
             case 0x000D: {   /* full ManeuverList: ordered u16 indices, [0]=current, [1]="then..." */
                 size_t k = 0;
@@ -160,9 +160,11 @@ int rgd_parse_update(const uint8_t* p, size_t n, rg_update_t* out) {
                 while (k + 2 <= vl && out->maneuver_list_n < RG_MAX_MANEUVER_LIST) {
                     out->maneuver_list[out->maneuver_list_n++] = rbe16(v + k); k += 2;
                 }
-                if (out->maneuver_list_n > 0) out->cur_maneuver_idx = out->maneuver_list[0];
+                if (out->maneuver_list_n > 0) { out->cur_maneuver_idx = out->maneuver_list[0]; out->present |= RG_HAS_LIST; }
             } break;
             case 0x000E: if (vl >= 2) out->maneuver_count = rbe16(v); break;
+            case 0x0010: if (vl >= 2) { out->lane_index = rbe16(v); out->present |= RG_HAS_LANE_INDEX; } break;
+            case 0x0012: if (vl >= 1) { out->lanes_showing = v[0] ? 1 : 0; out->present |= RG_HAS_LANE_SHOWING; } break;
             case 0x0013: cpstr(out->source, sizeof(out->source), v, vl); break;
             default: break;
         }
@@ -291,4 +293,102 @@ int rgd_apple_to_aa_type(uint8_t type, uint8_t side, int* exit_out) {
         case 15: case 16: case 17: return AA_FERRY; /* ferries */
         default: return AA_STRAIGHT;                /* 0 NoTurn, 3 Straight, 5 FollowRoad, 51 ChangeHighway, unknown */
     }
+}
+
+int rgd_refine_turn(uint8_t apple_type, int exit_angle, int aa) {
+    int left;
+    switch (apple_type) {
+        case 1: case 20: case 47: case 49: left = 1; break;
+        case 2: case 21: case 48: case 50: left = 0; break;
+        default: return aa;
+    }
+    if (exit_angle < -180 || exit_angle > 180) return aa;   /* 1000 = absent */
+    int mag = exit_angle < 0 ? -exit_angle : exit_angle;
+    if (mag < 10) return aa;   /* a "turn" straight ahead: an unset angle, not a slight turn (cerary treats 0 so) */
+    if (mag <= 55) return left ? AA_SLIGHT_LEFT : AA_SLIGHT_RIGHT;
+    if (mag >= 125) return left ? AA_SHARP_LEFT : AA_SHARP_RIGHT;
+    return left ? AA_TURN_LEFT : AA_TURN_RIGHT;
+}
+
+/* ---------- 0x5204 lane set -> L= ----------
+ * Angle sign/order are not yet confirmed on a real capture: CP_LANE_MIRROR / CP_LANE_REVERSE flip them at runtime. */
+int rgd_lane_shape(int a, int mirror) {
+    if (mirror) a = -a;
+    int m = a < 0 ? -a : a, left = a < 0;
+    if (m <= 15)  return 1;              /* straight */
+    if (m <= 45)  return left ? 2 : 3;   /* slight */
+    if (m <= 135) return left ? 4 : 5;   /* normal */
+    if (m <= 170) return left ? 6 : 7;   /* sharp */
+    return left ? 8 : 9;                  /* u-turn */
+}
+int rgd_lane_string(const rg_laneinfo_t* li, int mirror, int reverse, char* out, size_t cap) {
+    if (!out || cap == 0) return 0;
+    out[0] = 0;
+    if (!li || li->n <= 0 || cap < 16) return 0;
+    int n = li->n < RG_MAX_LANES ? li->n : RG_MAX_LANES, ord[RG_MAX_LANES];
+    for (int i = 0; i < n; i++) {                 /* stable insertion sort by position */
+        int j = i;
+        while (j > 0 && li->lanes[ord[j - 1]].position > li->lanes[i].position) { ord[j] = ord[j - 1]; j--; }
+        ord[j] = i;
+    }
+    int o = 0;
+    for (int x = 0; x < n && o < (int)cap - 12; x++) {
+        const rg_lane_t* L = &li->lanes[ord[reverse ? n - 1 - x : x]];
+        if (x) out[o++] = ',';
+        int take = L->status >= 1;
+        if (L->ang_n <= 0) {                      /* no angles: the highlight alone, else straight on */
+            if (take) out[o++] = '!';
+            out[o++] = (char)('0' + (L->highlight != 1000 ? rgd_lane_shape(L->highlight, mirror) : 1));
+            continue;
+        }
+        int hk = -1;
+        if (take) {
+            hk = 0;
+            for (int k = 0; k < L->ang_n; k++) if (L->highlight != 1000 && L->ang[k] == L->highlight) { hk = k; break; }
+        }
+        for (int k = 0; k < L->ang_n && k < RG_MAX_ANGLES && o < (int)cap - 3; k++) {
+            if (k == hk) out[o++] = '!';
+            out[o++] = (char)('0' + rgd_lane_shape(L->ang[k], mirror));
+        }
+    }
+    out[o] = 0;
+    return o;
+}
+
+/* ---- lane sets by index (see iap2_rgd.h) ---- */
+void rgd_lanes_reset(rg_lane_cache_t* c) {
+    if (!c) return;
+    memset(c, 0, sizeof(*c));
+    for (int i = 0; i < RG_LANE_SLOTS; i++) { c->idx[i] = -1; c->man[i] = -1; }
+    c->held_man = -1;
+}
+void rgd_lanes_put(rg_lane_cache_t* c, const rg_laneinfo_t* li, int cur_man) {
+    if (!c || !li) return;
+    int s = -1;
+    for (int i = 0; i < RG_LANE_SLOTS && s < 0; i++) if (c->idx[i] == (int)li->index) s = i;     /* same index: update */
+    for (int i = 0; i < RG_LANE_SLOTS && s < 0; i++) if (c->idx[i] < 0) s = i;                   /* an empty slot */
+    if (s < 0) {                                                                                 /* else the oldest */
+        s = 0;
+        for (int i = 1; i < RG_LANE_SLOTS; i++) if (c->seq[i] - c->seq[s] > 0x80000000u) s = i;
+    }
+    c->set[s] = *li; c->idx[s] = (int)li->index; c->man[s] = cur_man; c->seq[s] = ++c->next_seq;
+}
+const rg_laneinfo_t* rgd_lanes_pick(rg_lane_cache_t* c, int cur_man, int showing, int index, int hold, uint32_t now_ms) {
+    if (!c) return 0;
+    int best = -1;
+    if (showing != 0) {
+        for (int i = 0; i < RG_LANE_SLOTS; i++) {
+            if (c->idx[i] < 0) continue;
+            if (index >= 0) { if (c->idx[i] == index) { best = i; break; } continue; }
+            if (showing < 0 && c->man[i] != cur_man) continue;
+            if (best < 0 || c->seq[i] - c->seq[best] < 0x80000000u) best = i;                   /* the newest */
+        }
+    }
+    if (best >= 0 && c->set[best].n > 0) {
+        c->held = c->set[best]; c->held_have = 1; c->held_man = cur_man; c->held_ms = now_ms;
+        return &c->set[best];
+    }
+    if (hold && c->held_have && c->held_man == cur_man && (uint32_t)(now_ms - c->held_ms) < RG_LANE_HOLD_MS)
+        return &c->held;
+    return 0;
 }

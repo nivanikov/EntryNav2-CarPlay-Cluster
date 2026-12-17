@@ -142,7 +142,109 @@ static void test_lane(void) {
     CHECK(li.lanes[0].highlight == 1000, "lane highlight default 1000");
 }
 
+/* ---- partial 0x5201 + lane fields: absent fields flagged, never read as 0 ---- */
+static void test_update_partial(void) {
+    uint8_t up[64]; int uo = 0; rg_update_t u;
+    { uint8_t st = 1; uo += iap2_tlv(up + uo, sizeof(up) - uo, 0x0001, &st, 1); }
+    { uint8_t li[2]; wbe16(li, 4); uo += iap2_tlv(up + uo, sizeof(up) - uo, 0x0010, li, 2); }   /* LaneGuidanceIndex 4 */
+    { uint8_t sh = 1; uo += iap2_tlv(up + uo, sizeof(up) - uo, 0x0012, &sh, 1); }              /* showing */
+    CHECK(rgd_parse_update(up, (size_t)uo, &u) == 1, "partial update parses");
+    CHECK(!(u.present & RG_HAS_LIST) && !(u.present & RG_HAS_DIST), "no list / no distance flagged absent");
+    CHECK((u.present & RG_HAS_LANE_INDEX) && u.lane_index == 4, "lane index 4 present");
+    CHECK((u.present & RG_HAS_LANE_SHOWING) && u.lanes_showing == 1, "lanes showing present");
+    uo = 0;
+    { uint8_t d[4]; wbe32(d, 250); uo += iap2_tlv(up + uo, sizeof(up) - uo, 0x000A, d, 4); }
+    uo += iap2_tlv(up + uo, sizeof(up) - uo, 0x000D, "", 0);                                    /* empty list */
+    CHECK(rgd_parse_update(up, (size_t)uo, &u) == 1, "update with empty list parses");
+    CHECK((u.present & RG_HAS_DIST) && u.dist_to_maneuver == 250 && !(u.present & RG_HAS_LIST),
+          "distance present, empty list is not a list");
+}
+
+/* ---- lane set -> L= ---- */
+static rg_lane_t mklane(uint16_t pos, uint8_t st, int16_t hl, int n, int a0, int a1) {
+    rg_lane_t L; memset(&L, 0, sizeof(L)); L.position = pos; L.status = st; L.highlight = hl; L.ang_n = n;
+    L.ang[0] = (int16_t)a0; L.ang[1] = (int16_t)a1; return L;
+}
+static void test_lane_string(void) {
+    rg_laneinfo_t li; memset(&li, 0, sizeof(li)); char b[128];
+    li.n = 3;   /* sent out of order: position sorts them */
+    li.lanes[0] = mklane(2, 0, 1000, 1, 90, 0);      /* right lane: right only, not to take */
+    li.lanes[1] = mklane(0, 2, 1000, 1, -90, 0);     /* left lane: left, preferred */
+    li.lanes[2] = mklane(1, 1, 0, 2, -90, 0);        /* middle: left+straight, take straight (highlight 0) */
+    CHECK(rgd_lane_string(&li, 0, 0, b, sizeof(b)) > 0 && !strcmp(b, "!4,4!1,5"), "lanes sorted, highlight marked");
+    CHECK(rgd_lane_string(&li, 1, 0, b, sizeof(b)) > 0 && !strcmp(b, "!5,5!1,4"), "mirror flips left/right");
+    CHECK(rgd_lane_string(&li, 0, 1, b, sizeof(b)) > 0 && !strcmp(b, "5,4!1,!4"), "reverse flips the order");
+    li.n = 1; li.lanes[0] = mklane(0, 1, -30, 0, 0, 0);   /* no angles, highlight only */
+    CHECK(rgd_lane_string(&li, 0, 0, b, sizeof(b)) > 0 && !strcmp(b, "!2"), "highlight-only lane");
+    li.n = 0;
+    CHECK(rgd_lane_string(&li, 0, 0, b, sizeof(b)) == 0 && b[0] == 0, "no lanes -> empty");
+    li.n = RG_MAX_LANES;
+    for (int i = 0; i < RG_MAX_LANES; i++) { li.lanes[i] = mklane((uint16_t)i, 1, 1000, RG_MAX_ANGLES, 0, 0); }
+    CHECK(rgd_lane_string(&li, 0, 0, b, 20) < 20 && strlen(b) < 20, "small buffer bounded");
+    CHECK(rgd_lane_shape(0, 0) == 1 && rgd_lane_shape(-30, 0) == 2 && rgd_lane_shape(150, 0) == 7 &&
+          rgd_lane_shape(180, 0) == 9, "shape thresholds");
+}
+
 /* ---- malformed / fuzz: must never crash (ASan/UBSan) and must reject cleanly ---- */
+/* ---- lane sets by index: bursts, hold, eviction (the "row shows for a second" bug) ---- */
+static rg_laneinfo_t mkset(uint16_t index, int n) {
+    rg_laneinfo_t li; memset(&li, 0, sizeof(li)); li.have = 1; li.index = index; li.n = n;
+    for (int i = 0; i < n && i < RG_MAX_LANES; i++) li.lanes[i] = mklane((uint16_t)i, i == 0 ? 2 : 0, 1000, 1, (int)index, 0);
+    return li;
+}
+static void test_lane_cache(void) {
+    rg_lane_cache_t c; rgd_lanes_reset(&c);
+    const rg_laneinfo_t* r;
+    CHECK(rgd_lanes_pick(&c, 0, 1, 7, 1, 1000) == 0, "empty cache -> nothing");
+    rg_laneinfo_t a = mkset(7, 3); rgd_lanes_put(&c, &a, 33);
+    r = rgd_lanes_pick(&c, 33, 1, 7, 1, 1000);
+    CHECK(r && r->index == 7, "single set shown by LaneGuidanceIndex");
+    for (int k = 7; k <= 11; k++) { rg_laneinfo_t b = mkset((uint16_t)k, 3); rgd_lanes_put(&c, &b, 33); }   /* burst */
+    r = rgd_lanes_pick(&c, 33, 1, 7, 0, 1100);
+    CHECK(r && r->index == 7, "after a 7..11 burst the current set 7 still shows (was: latest set 11 -> row gone)");
+    r = rgd_lanes_pick(&c, 33, 1, 9, 0, 1200);
+    CHECK(r && r->index == 9, "index moves to 9 -> set 9");
+    r = rgd_lanes_pick(&c, 33, 1, 12, 1, 1300);
+    CHECK(r && r->index == 9, "index 12 not here yet: hold keeps set 9 on the same maneuver");
+    CHECK(rgd_lanes_pick(&c, 33, 1, 12, 0, 1300) == 0, "no hold -> nothing");
+    r = rgd_lanes_pick(&c, 33, 0, 9, 1, 1400);
+    CHECK(r && r->index == 9, "showing flickers to 0: hold keeps the row");
+    CHECK(rgd_lanes_pick(&c, 33, 0, 9, 0, 1400) == 0, "showing 0 without hold -> nothing");
+    CHECK(rgd_lanes_pick(&c, 34, 1, 12, 1, 1500) == 0, "new maneuver: the old row is not held");
+    r = rgd_lanes_pick(&c, 34, 1, 10, 1, 1600);
+    CHECK(r && r->index == 10, "new maneuver, its set 10");
+    CHECK(rgd_lanes_pick(&c, 34, 0, 10, 1, 1600 + RG_LANE_HOLD_MS - 1) != 0, "held just under the limit");
+    CHECK(rgd_lanes_pick(&c, 34, 0, 10, 1, 1600 + RG_LANE_HOLD_MS) == 0, "hold expires");
+    /* no lane fields at all: the newest set that came during the current maneuver */
+    rgd_lanes_reset(&c);
+    rg_laneinfo_t p1 = mkset(1, 2), p2 = mkset(2, 2), p3 = mkset(3, 2);
+    rgd_lanes_put(&c, &p1, 5); rgd_lanes_put(&c, &p2, 5); rgd_lanes_put(&c, &p3, 6);
+    r = rgd_lanes_pick(&c, 5, -1, -1, 0, 0);
+    CHECK(r && r->index == 2, "no fields: newest set of maneuver 5");
+    r = rgd_lanes_pick(&c, 7, 1, -1, 0, 0);
+    CHECK(r && r->index == 3, "showing 1, no index: newest set");
+    CHECK(rgd_lanes_pick(&c, 7, -1, -1, 0, 0) == 0, "no fields, no set for maneuver 7");
+    /* same index replaces its set; an empty set is never shown */
+    rg_laneinfo_t p2b = mkset(2, 4); rgd_lanes_put(&c, &p2b, 5);
+    r = rgd_lanes_pick(&c, 5, 1, 2, 0, 0);
+    CHECK(r && r->n == 4, "same index: the newer set");
+    rg_laneinfo_t e = mkset(4, 0); rgd_lanes_put(&c, &e, 5);
+    CHECK(rgd_lanes_pick(&c, 5, 1, 4, 0, 0) == 0, "empty set not shown");
+    /* eviction: the oldest goes */
+    rgd_lanes_reset(&c);
+    for (int k = 0; k < RG_LANE_SLOTS + 2; k++) { rg_laneinfo_t b = mkset((uint16_t)k, 1); rgd_lanes_put(&c, &b, 1); }
+    CHECK(rgd_lanes_pick(&c, 1, 1, 0, 0, 0) == 0 && rgd_lanes_pick(&c, 1, 1, 1, 0, 0) == 0, "oldest two evicted");
+    r = rgd_lanes_pick(&c, 1, 1, RG_LANE_SLOTS + 1, 0, 0);
+    CHECK(r && r->index == RG_LANE_SLOTS + 1, "newest kept");
+    r = rgd_lanes_pick(&c, 1, 1, 2, 0, 0);
+    CHECK(r && r->index == 2, "third oldest kept");
+    /* uint32 wrap of the clock */
+    rgd_lanes_reset(&c);
+    rgd_lanes_put(&c, &a, 1);
+    CHECK(rgd_lanes_pick(&c, 1, 1, 7, 1, 0xFFFFFF00u) != 0, "pick before the wrap");
+    CHECK(rgd_lanes_pick(&c, 1, 0, 7, 1, 0x00000100u) != 0, "hold across the uint32 wrap");
+}
+
 static void test_malformed(void) {
     rg_maneuver_t m; rg_update_t u; rg_laneinfo_t li; uint16_t mid; const uint8_t* p; size_t n;
     /* bad sync */
@@ -244,6 +346,27 @@ static void test_rebuild_identify(void) {
     CHECK(ol2 == ol, "rebuild is idempotent (no dup ids)");
 }
 
+/* exit-angle refinement of plain turns (rgd_refine_turn) */
+static void test_refine_turn(void) {
+    CHECK(rgd_refine_turn(1, 1000, 7) == 7,   "refine: absent angle (1000) keeps turn-left");
+    CHECK(rgd_refine_turn(1, 0, 7) == 7,      "refine: angle 0 (unset) keeps turn-left");
+    CHECK(rgd_refine_turn(1, -45, 7) == 5,    "refine: LeftTurn @-45 -> slight-left(5)");
+    CHECK(rgd_refine_turn(1, 45, 7) == 5,     "refine: LeftTurn @+45 (sign ignored) -> slight-left(5)");
+    CHECK(rgd_refine_turn(1, -90, 7) == 7,    "refine: LeftTurn @-90 -> turn-left(7)");
+    CHECK(rgd_refine_turn(1, -150, 7) == 9,   "refine: LeftTurn @-150 -> sharp-left(9)");
+    CHECK(rgd_refine_turn(2, 30, 8) == 6,     "refine: RightTurn @30 -> slight-right(6)");
+    CHECK(rgd_refine_turn(2, 125, 8) == 10,   "refine: RightTurn @125 -> sharp-right(10)");
+    CHECK(rgd_refine_turn(2, 55, 8) == 6,     "refine: RightTurn @55 boundary -> slight-right(6)");
+    CHECK(rgd_refine_turn(2, 56, 8) == 8,     "refine: RightTurn @56 -> turn-right(8)");
+    CHECK(rgd_refine_turn(47, 90, 9) == 7,    "refine: SharpLeft @90 -> turn-left(7)");
+    CHECK(rgd_refine_turn(50, 160, 6) == 10,  "refine: SlightRight @160 -> sharp-right(10)");
+    CHECK(rgd_refine_turn(21, 20, 8) == 6,    "refine: RightTurnAtEnd @20 -> slight-right(6)");
+    CHECK(rgd_refine_turn(13, 120, 3) == 3,   "refine: KeepLeft untouched");
+    CHECK(rgd_refine_turn(30, 90, 45) == 45,  "refine: roundabout exit untouched");
+    CHECK(rgd_refine_turn(4, 180, 11) == 11,  "refine: U-turn untouched");
+    CHECK(rgd_refine_turn(1, 181, 7) == 7,    "refine: out-of-range angle keeps turn-left");
+}
+
 int main(void) {
     test_component();
     test_rebuild_identify();
@@ -253,8 +376,12 @@ int main(void) {
     test_maneuver_list();
     test_update();
     test_lane();
+    test_update_partial();
+    test_lane_string();
+    test_lane_cache();
     test_malformed();
     test_dirmap();
+    test_refine_turn();
     printf("\n%d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

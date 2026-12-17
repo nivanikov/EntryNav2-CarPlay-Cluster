@@ -24,6 +24,14 @@
  *   CP_RGD_PATCH=1    declare RG lists + 0x001E in the Identify (v17; the accepted declaration)
  *   CP_FORWARD=1      forward parsed maneuvers as UDP to carplay-kombi (CP_UDP_PORT, default 42042)
  *   CP_COMP_ID=0xNNNN component id (default 0x0F0E)
+ *   --- display (also set from the iDrive menu: /var/local/data/CarPlayCluster/menu.conf wins over this file) ---
+ *   CP_EXIT_ANGLE=1   slight / normal / sharp turn from the junction exit angle (default ON)
+ *   CP_THEN=1         send the "then..." maneuver (N=) (default ON)
+ *   CP_LANES=1        send the lane row (L=) (default ON)
+ *   CP_LANE_MIRROR / CP_LANE_REVERSE   flip lane angle sign / lane order
+ *   --- debug without the disk ---
+ *   /tmp/cpshim.tap present -> detail lines as UDP to 127.0.0.1:42043 (`carplay-kombi --tap`); "raw" -> + TLV dumps
+ *   CP_FWD_LOG / CP_RGD_DUMP   the same detail into the log FILE (never leave on: it filled the disk once)
  *   --- native subscribe (v18) ---
  *   CP_RGD_SUBSCRIBE=1  ACTIVE: call StartRouteGuidanceUpdates (needs PATCH active + ident-accept + auth)
  *   CP_SUB_GEN=N        crash-guard generation; must exceed the marker (/var/local/cpshim.gen) to arm
@@ -69,19 +77,67 @@ static int is_carplay(void) {
     cached = (strncmp(c, "CARPLAY", 7) == 0) ? 1 : 0;
     return cached;
 }
-static void shim_log(const char* fmt, ...) {
+/* Live debug without the disk ("tap"): while /tmp/cpshim.tap exists (tmpfs; `carplay-kombi --tap` creates it and
+ * removes it on exit), every log line -- the detailed per-message ones included -- also goes out as one UDP datagram
+ * to 127.0.0.1:CP_TAP_PORT (42043). The detailed lines then reach ONLY the tap, never the log file, unless CP_FWD_LOG /
+ * CP_RGD_DUMP ask for the file too (those filled the persistent partition once). "raw" in the marker adds TLV dumps.
+ * The marker is looked at once a second at most. */
+static int g_tap_fd = -1;
+static int g_tap_level = 0;          /* 0 off, 1 decoded lines, 2 + raw TLV dumps */
+static long g_tap_checked = -1;
+static int tap_level(void) {
+    struct timeval tv; gettimeofday(&tv, 0);
+    if (tv.tv_sec != g_tap_checked) {
+        g_tap_checked = tv.tv_sec;
+        int fd = open("/tmp/cpshim.tap", O_RDONLY);
+        if (fd < 0) { g_tap_level = 0; }
+        else { char b[16]; int n = (int)read(fd, b, sizeof(b) - 1); close(fd);
+               if (n < 0) n = 0; b[n] = 0; g_tap_level = strstr(b, "raw") ? 2 : 1; }
+    }
+    return g_tap_level;
+}
+static void tap_send(const char* line, int n) {
+    if (g_tap_fd < 0) { g_tap_fd = socket(AF_INET, SOCK_DGRAM, 0); if (g_tap_fd < 0) return;
+        fcntl(g_tap_fd, F_SETFL, fcntl(g_tap_fd, F_GETFL, 0) | O_NONBLOCK); }
+    const char* e = getenv("CP_TAP_PORT");
+    struct sockaddr_in a; memset(&a, 0, sizeof(a)); a.sin_family = AF_INET;
+    a.sin_port = htons((uint16_t)((e && *e) ? atoi(e) : 42043)); a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    sendto(g_tap_fd, line, (size_t)n, MSG_DONTWAIT, (struct sockaddr*)&a, sizeof(a));
+}
+static void log_line(int to_file, int to_tap, const char* fmt, va_list ap) {
+    if (!to_file && !to_tap) return;
+    char line[768]; struct timeval tv; gettimeofday(&tv, 0);
+    int n = snprintf(line, sizeof(line), "[cpshim %ld.%03ld] ", (long)tv.tv_sec, (long)tv.tv_usec / 1000);
+    n += vsnprintf(line + n, sizeof(line) - n, fmt, ap);
+    if (n > (int)sizeof(line) - 2) n = sizeof(line) - 2;
+    line[n++] = '\n';
+    if (to_tap) tap_send(line, n);
+    if (!to_file) return;
     if (g_logfd < 0) {
         const char* p = getenv("CP_SHIM_LOG"); if (!p || !*p) p = "/tmp/cpshim.log";
         g_logfd = open(p, O_WRONLY | O_CREAT | O_APPEND, 0644);
         if (g_logfd < 0) return;
     }
-    char line[768]; struct timeval tv; gettimeofday(&tv, 0);
-    int n = snprintf(line, sizeof(line), "[cpshim %ld.%03ld] ", (long)tv.tv_sec, (long)tv.tv_usec / 1000);
-    va_list ap; va_start(ap, fmt); n += vsnprintf(line + n, sizeof(line) - n, fmt, ap); va_end(ap);
-    if (n > (int)sizeof(line) - 2) n = sizeof(line) - 2;
-    line[n++] = '\n';
     if (write(g_logfd, line, n) < 0) { /* ignore */ }
 }
+/* the few lifecycle lines: always to the file (and the tap) */
+static void shim_log(const char* fmt, ...) {
+    va_list ap; va_start(ap, fmt); log_line(1, tap_level() > 0, fmt, ap); va_end(ap);
+}
+static int opt(const char* k, int d);
+/* per-message detail: the tap, and the file only with CP_FWD_LOG */
+static void vlog(const char* fmt, ...) {
+    int f = opt("CP_FWD_LOG", 0), t = tap_level() > 0;
+    if (!f && !t) return;
+    va_list ap; va_start(ap, fmt); log_line(f, t, fmt, ap); va_end(ap);
+}
+/* raw TLV dumps: the tap at level "raw", the file only with CP_RGD_DUMP */
+static void rlog(const char* fmt, ...) {
+    int f = opt("CP_RGD_DUMP", 0), t = tap_level() > 1;
+    if (!f && !t) return;
+    va_list ap; va_start(ap, fmt); log_line(f, t, fmt, ap); va_end(ap);
+}
+static int raw_wanted(void) { return opt("CP_RGD_DUMP", 0) || tap_level() > 1; }
 static void hexdump(const char* tag, const unsigned char* b, int n) {
     char h[16 * 3 + 1]; int m = n < 16 ? n : 16, p = 0;
     for (int i = 0; i < m; i++) p += snprintf(h + p, sizeof(h) - p, "%02x ", b[i]);
@@ -98,32 +154,41 @@ static void hexdump_full(const char* tag, const unsigned char* b, int n) {
 }
 static long now_ms(void){ struct timeval tv; gettimeofday(&tv, 0); return (long)tv.tv_sec * 1000 + tv.tv_usec / 1000; }
 
-/* tiny KEY=VALUE conf, mtime-gated hot reload */
-static char g_cfg_path[256];
-static char g_cfg_buf[2048];
-static time_t g_cfg_mtime = 0;
+/* tiny KEY=VALUE conf, mtime-gated hot reload. Two files: the base conf (/var/local/cpshim.conf, CP_CONF) and the
+ * iDrive menu's (/var/local/data/CarPlayCluster/menu.conf, CP_MENU_CONF), which wins for the keys it has. */
+typedef struct {
+    const char* env; const char* def; char path[256]; char buf[2048]; time_t mtime; off_t size; long checked;
+} cfg_file_t;
+static cfg_file_t g_cfg_base = { "CP_CONF", "/var/local/cpshim.conf", "", "", 0, -1, 0 };
+static cfg_file_t g_cfg_menu = { "CP_MENU_CONF", "/var/local/data/CarPlayCluster/menu.conf", "", "", 0, -1, 0 };
 static pthread_mutex_t g_cfg_lock = PTHREAD_MUTEX_INITIALIZER;
-static const char* cfg_path(void) {
-    if (!g_cfg_path[0]) { const char* p = getenv("CP_CONF"); if (!p || !*p) p = "/var/local/cpshim.conf";
-        strncpy(g_cfg_path, p, sizeof(g_cfg_path) - 1); }
-    return g_cfg_path;
+static void cfg_reload(cfg_file_t* c) {
+    long now = now_ms();   /* wraps on 32-bit ARM: compare as unsigned differences */
+    if ((unsigned long)now - (unsigned long)c->checked < 500UL) return;   /* twice a second at most */
+    c->checked = now;
+    if (!c->path[0]) { const char* p = getenv(c->env); if (!p || !*p) p = c->def;
+        strncpy(c->path, p, sizeof(c->path) - 1); }
+    struct stat st;
+    if (stat(c->path, &st) != 0) { c->buf[0] = 0; c->mtime = 0; c->size = -1; return; }   /* removed: no keys */
+    if (st.st_mtime == c->mtime && st.st_size == c->size) return;
+    int fd = open(c->path, O_RDONLY); if (fd < 0) return;
+    int n = (int)read(fd, c->buf, sizeof(c->buf) - 1); close(fd);
+    if (n < 0) n = 0; c->buf[n] = 0; c->mtime = st.st_mtime; c->size = st.st_size;
 }
-static void cfg_reload(void) {
-    struct stat st; if (stat(cfg_path(), &st) != 0) return;
-    if (st.st_mtime == g_cfg_mtime) return;
-    int fd = open(cfg_path(), O_RDONLY); if (fd < 0) return;
-    int n = (int)read(fd, g_cfg_buf, sizeof(g_cfg_buf) - 1); close(fd);
-    if (n < 0) n = 0; g_cfg_buf[n] = 0; g_cfg_mtime = st.st_mtime;
-}
-/* returns value for KEY from conf, else env, else defv */
-static int cfg_int(const char* key, int defv) {
-    pthread_mutex_lock(&g_cfg_lock); cfg_reload();
-    int ret = defv, found = 0; size_t kl = strlen(key); const char* p = g_cfg_buf;
+static int cfg_find(const char* buf, const char* key, int* out) {
+    int found = 0; size_t kl = strlen(key); const char* p = buf;
     while (*p) {
         const char* nl = strchr(p, '\n'); size_t ll = nl ? (size_t)(nl - p) : strlen(p);
-        if (ll > kl && strncmp(p, key, kl) == 0 && p[kl] == '=') { ret = (int)strtol(p + kl + 1, 0, 0); found = 1; }
+        if (ll > kl && strncmp(p, key, kl) == 0 && p[kl] == '=') { *out = (int)strtol(p + kl + 1, 0, 0); found = 1; }
         if (!nl) break; p = nl + 1;
     }
+    return found;
+}
+/* returns value for KEY from the menu conf, else the base conf, else env, else defv */
+static int cfg_int(const char* key, int defv) {
+    pthread_mutex_lock(&g_cfg_lock); cfg_reload(&g_cfg_base); cfg_reload(&g_cfg_menu);
+    int ret = defv;
+    int found = cfg_find(g_cfg_menu.buf, key, &ret) || cfg_find(g_cfg_base.buf, key, &ret);
     pthread_mutex_unlock(&g_cfg_lock);
     if (!found) { const char* e = getenv(key); if (e && *e) ret = (int)strtol(e, 0, 0); }
     return ret;
@@ -209,40 +274,26 @@ static const rg_maneuver_t* man_find(int idx) {
     return g_man_slot_idx[s] == idx ? &g_man_slot[s] : 0;
 }
 
-/* Lane guidance (0x5204): cache the latest lane set by its maneuver index; it rides along with the maneuver datagram as
- * L=<lanes> (lanes left->right, ',' between lanes; each direction a shape digit 0..9, '!' before the lane to take).
- * The iAP2 angle -> LaneShape.shape mapping is best-effort until a real 0x5204 capture calibrates it (raw fields are
- * logged with CP_FWD_LOG so the next drive pins it down). */
-static rg_laneinfo_t g_lanes;
-static int g_lanes_have = 0;
-static int g_lanes_idx = -1;
+/* Lane guidance (0x5204): every set is cached by its own index (rgd_lanes_*: the phone sends one per upcoming lane
+ * junction, 3-5 in a burst); the one to show rides along with the maneuver datagram as L= (see rgd_lane_string).
+ * Which set, and whether at all, is the phone's call, from every 0x5201: LaneGuidanceShowing (0x12) and
+ * LaneGuidanceIndex (0x10). CP_LANE_HOLD (default on) keeps the last shown set until the maneuver changes when nothing
+ * fresh matches. Angle sign / lane order are unconfirmed: CP_LANE_MIRROR=1 / CP_LANE_REVERSE=1 flip them live. */
+static rg_lane_cache_t g_lanecache;
+static int g_lanecache_init = 0;
+static int g_lane_showing = -1;    /* the latest 0x5201 LaneGuidanceShowing; -1: never sent */
+static int g_lane_index = -1;      /* the latest 0x5201 LaneGuidanceIndex; -1: never sent */
 
-/* iAP2 JunctionAngle -> androidx LaneDirection.Shape (0 unk,1 straight,2/3 slight L/R,4/5 L/R,6/7 sharp L/R,8/9 uturn).
- * Assumes signed degrees, negative = left -- CONFIRM from the capture log and adjust the thresholds/sign if needed. */
-static int lane_angle_to_shape(int a) {
-    int m = a < 0 ? -a : a, left = a < 0;
-    if (m <= 15)  return 1;              /* straight */
-    if (m <= 45)  return left ? 2 : 3;   /* slight */
-    if (m <= 135) return left ? 4 : 5;   /* normal */
-    if (m <= 170) return left ? 6 : 7;   /* sharp */
-    return left ? 8 : 9;                  /* u-turn */
+static void lanes_reset(void) {
+    rgd_lanes_reset(&g_lanecache); g_lanecache_init = 1; g_lane_showing = -1; g_lane_index = -1;
 }
-/* Build the L= value from the cached lane set. Returns the length, 0 if nothing renderable. */
-static int build_lane_str(char* out, size_t cap) {
-    int o = 0;
-    for (int i = 0; i < g_lanes.n && o < (int)cap - 8; i++) {
-        const rg_lane_t* L = &g_lanes.lanes[i];
-        if (i) out[o++] = ',';
-        int take = (L->status >= 1);              /* status 2 preferred, 1 usable (best-effort) */
-        int ndir = L->ang_n > 0 ? L->ang_n : 1;
-        for (int k = 0; k < ndir && o < (int)cap - 4; k++) {
-            int shape = L->ang_n > 0 ? lane_angle_to_shape(L->ang[k]) : 1;
-            if (take && k == 0) out[o++] = '!';   /* the lane's primary direction = the one to take */
-            out[o++] = (char)('0' + (shape % 10));
-        }
-    }
-    out[o] = 0;
-    return o;
+static const rg_laneinfo_t* lanes_now(void) {
+    if (!g_lanecache_init) lanes_reset();
+    return rgd_lanes_pick(&g_lanecache, g_man_cur, g_lane_showing, g_lane_index, opt("CP_LANE_HOLD", 1),
+                          (uint32_t)now_ms());
+}
+static int build_lane_str(const rg_laneinfo_t* li, char* out, size_t cap) {
+    return rgd_lane_string(li, opt("CP_LANE_MIRROR", 0), opt("CP_LANE_REVERSE", 0), out, cap);
 }
 
 /* Replicate carplay-kombi metric() (kombi_display.cpp): >= ~1000 m -> "X.X" km (unit kUnitKilometresTenths=3);
@@ -263,7 +314,7 @@ static void dump_tlvs(const char* tag, const uint8_t* p, size_t n) {
         uint16_t id = rbe16(p + 2); const uint8_t* v = p + 4; size_t vl = tlen - 4;
         char h[24 * 3 + 4]; int hp = 0; size_t m = vl < 24 ? vl : 24;
         for (size_t k = 0; k < m; k++) hp += snprintf(h + hp, sizeof(h) - hp, "%02x ", v[k]);
-        shim_log("  %s id=0x%04x len=%u [%s%s]", tag, id, (unsigned)vl, h, vl > 24 ? "..." : "");
+        rlog("  %s id=0x%04x len=%u [%s%s]", tag, id, (unsigned)vl, h, vl > 24 ? "..." : "");
         p += tlen; n -= tlen;
     }
 }
@@ -285,19 +336,35 @@ static void send_feed(int guiding, int type, long metres, const char* road, int 
     a.sin_port = htons((uint16_t)cfg_int("CP_UDP_PORT", 42042));
     a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     sendto(g_udp, msg, (size_t)n, 0, (struct sockaddr*)&a, sizeof(a));
-    if (opt("CP_FWD_LOG", 0)) shim_log("FWD %.*s", n, msg);
+    vlog("FWD %.*s", n, msg);
 }
 /* Translate a cached Apple maneuver to its Android Auto type (+ roundabout exit), attach the "then..." maneuver's AA
  * type (next_aa, or -1 for none), and emit a complete datagram. */
+/* Apple maneuver -> AA type; with CP_EXIT_ANGLE (default on, iDrive menu) a plain turn is made slight / normal / sharp
+ * by its exit angle (rgd_refine_turn). */
+static int aa_type_of(const rg_maneuver_t* m, int* exit) {
+    int aa = rgd_apple_to_aa_type(m->type, m->driving_side, exit);
+    return opt("CP_EXIT_ANGLE", 1) ? rgd_refine_turn(m->type, m->exit_angle, aa) : aa;
+}
 static void emit_maneuver(const rg_maneuver_t* m, long metres, const char* road, int next_aa) {
     int exit = 0;
-    int aa = rgd_apple_to_aa_type(m->type, m->driving_side, &exit);
+    int aa = aa_type_of(m, &exit);
     char lanes[128]; lanes[0] = 0;
-    if (g_lanes_have && (g_lanes_idx == (int)m->index || g_lanes_idx < 0)) build_lane_str(lanes, sizeof(lanes));
+    const rg_laneinfo_t* li = opt("CP_LANES", 1) ? lanes_now() : 0;                 /* CP_LANES: iDrive menu */
+    if (li) build_lane_str(li, lanes, sizeof(lanes));
+    if (!opt("CP_THEN", 1)) next_aa = -1;                                          /* CP_THEN: iDrive menu */
     send_feed(1, aa, metres, road, exit, lanes[0] ? lanes : 0, next_aa);
-    if (opt("CP_FWD_LOG", 0))
-        shim_log("MAP idx=%u apple=%u side=%u -> aa=%d exit=%d next_aa=%d lanes='%s'(laneIdx=%d)",
-                 m->index, m->type, m->driving_side, aa, exit, next_aa, lanes, g_lanes_idx);
+    vlog("MAP idx=%u apple=%u side=%u angle=%d -> aa=%d exit=%d next_aa=%d lanes='%s'(set=%d show=%d idx=%d)",
+         m->index, m->type, m->driving_side, m->exit_angle, aa, exit, next_aa, lanes, li ? (int)li->index : -1,
+         g_lane_showing, g_lane_index);
+}
+/* The "then..." maneuver index from the latest ManeuverList: its 2nd entry, else the one after the current. */
+static int g_next_idx = -1;
+static uint32_t g_dist = 0;        /* the latest DistanceToNextManeuver (kept across updates that omit it) */
+static int next_aa_type(void) {
+    const rg_maneuver_t* nx = man_find(g_next_idx);
+    int e2;
+    return nx ? aa_type_of(nx, &e2) : -1;
 }
 /* 0x5202: cache the maneuver by its index. Display it only if it is the CURRENT maneuver (the index 0x5201 points at)
  * or we have no current one yet -- so a burst of upcoming maneuvers does not flicker across the cluster. */
@@ -308,7 +375,7 @@ static void forward_maneuver(const rg_maneuver_t* m) {
     g_man_last = (int)m->index; g_man_any = 1;
     if ((int)m->index == g_man_cur || g_man_cur < 0) {
         const char* road = m->after_road[0] ? m->after_road : m->desc;
-        emit_maneuver(m, (long)m->dist_between, road, -1);
+        emit_maneuver(m, (long)m->dist_between, road, next_aa_type());   /* keep the "then..." arrow */
     }
 }
 /* 0x5201: live distance update -> show the CURRENT maneuver (the one the ManeuverList points at) counting down, plus
@@ -316,39 +383,50 @@ static void forward_maneuver(const rg_maneuver_t* m) {
 static void forward_update(const rg_update_t* u) {
     if (u->route_state == 0) {   /* RouteGuidanceState 0 = guidance stopped: clear the arrow, don't show a stale/first
                                    * maneuver (otherwise the cluster drew maneuver 0 -- a U-turn -- after the route ended) */
+        lanes_reset();
         send_feed(0, 1, 0, "", 0, 0, -1);
         return;
     }
+    /* Partial updates: only what this one carries changes (a missing ManeuverList used to snap the cluster to maneuver
+     * 0 for a moment, a missing distance to "10 m"). */
+    if (u->present & RG_HAS_LIST) {
+        g_man_cur = (int)u->cur_maneuver_idx;
+        g_next_idx = u->maneuver_list_n >= 2 ? (int)u->maneuver_list[1] : g_man_cur + 1;
+    } else if (g_man_cur < 0) {        /* no list yet (or a phone that never sends one): the first maneuver, as before */
+        g_man_cur = 0; g_next_idx = 1;
+    }
+    if (u->present & RG_HAS_DIST) g_dist = u->dist_to_maneuver;
+    if (!g_lanecache_init) lanes_reset();
+    if (u->present & RG_HAS_LANE_SHOWING) g_lane_showing = u->lanes_showing;
+    if (u->present & RG_HAS_LANE_INDEX) g_lane_index = u->lane_index;
     if (!g_man_any) return;
-    g_man_cur = (int)u->cur_maneuver_idx;
     const rg_maneuver_t* m = man_find(g_man_cur);
     if (!m) m = man_find(g_man_last);   /* fallback: newest cached maneuver */
     if (!m) return;
-    int next_aa = -1;
-    const rg_maneuver_t* nx = 0;                          /* the "then..." maneuver = 2nd entry of the ManeuverList */
-    if (u->maneuver_list_n >= 2) nx = man_find((int)u->maneuver_list[1]);
-    else                         nx = man_find(g_man_cur + 1);   /* fallback if the 0x0D list had <2 entries */
-    if (nx) { int e2; next_aa = rgd_apple_to_aa_type(nx->type, nx->driving_side, &e2); }
+    int next_aa = next_aa_type();
     const char* road = u->road[0] ? u->road : (m->after_road[0] ? m->after_road : m->desc);
-    emit_maneuver(m, (long)u->dist_to_maneuver, road, next_aa);
-    if (nx && opt("CP_FWD_LOG", 0))
-        shim_log("NEXT idx=%u apple=%u -> aa=%d road='%s'", nx->index, nx->type, next_aa,
-                 nx->after_road[0] ? nx->after_road : nx->desc);
+    emit_maneuver(m, (long)g_dist, road, next_aa);
+    if (next_aa >= 0) {
+        const rg_maneuver_t* nx = man_find(g_next_idx);
+        vlog("NEXT idx=%u apple=%u angle=%d -> aa=%d road='%s'", nx->index, nx->type, nx->exit_angle, next_aa,
+             nx->after_road[0] ? nx->after_road : nx->desc);
+    }
 }
 
-/* 0x5204: cache the lane set (keyed by its maneuver index) and log the raw per-lane fields so the angle->shape mapping
- * can be calibrated from a real capture. Lanes ride out with the next maneuver datagram (see emit_maneuver). */
+/* 0x5204: cache the lane set under its own lane-guidance index (see lanes_now) and, with CP_FWD_LOG or the tap, log
+ * the raw per-lane fields. Lanes ride out with the next maneuver datagram (see emit_maneuver). */
 static void forward_lane(const rg_laneinfo_t* li) {
-    g_lanes = *li; g_lanes_have = 1; g_lanes_idx = (int)li->index;
-    if (opt("CP_FWD_LOG", 0)) {
-        char buf[128]; build_lane_str(buf, sizeof(buf));
-        shim_log("LANE idx=%u n=%d -> L='%s'", li->index, li->n, buf);
+    if (!g_lanecache_init) lanes_reset();
+    rgd_lanes_put(&g_lanecache, li, g_man_cur);
+    if (opt("CP_FWD_LOG", 0) || tap_level() > 0) {
+        char buf[128]; build_lane_str(li, buf, sizeof(buf));
+        vlog("LANE idx=%u n=%d -> L='%s'", li->index, li->n, buf);
         for (int i = 0; i < li->n; i++) {
             const rg_lane_t* L = &li->lanes[i];
             char ang[72]; int ao = 0;
             for (int k = 0; k < L->ang_n && ao < (int)sizeof(ang) - 8; k++)
                 ao += snprintf(ang + ao, sizeof(ang) - (size_t)ao, "%d ", L->ang[k]);
-            shim_log("  lane[%d] pos=%u status=%u highlight=%d angles=[%s]", i, L->position, L->status, L->highlight, ang);
+            vlog("  lane[%d] pos=%u status=%u highlight=%d angles=[%s]", i, L->position, L->status, L->highlight, ang);
         }
     }
 }
@@ -609,23 +687,26 @@ static void handle_incoming(const unsigned char* data, int len, const char* src)
     else if (mid == IAP2_MSG_IDENTIFY_REJECTED) { shim_log("%s 0x1D03 IdentifyREJECTED", src); }
     else if (mid == IAP2_MSG_AUTH_SUCCEEDED) { g_auth_done = 1; shim_log("%s 0xAA05 AuthSucceeded", src); }
     else if (mid == IAP2_MSG_RG_MANEUVER) { g_got_520x = 1;
-            if (opt("CP_RGD_DUMP", 0)) dump_tlvs("5202", pl, pn);
+            if (raw_wanted()) dump_tlvs("5202", pl, pn);
             rg_maneuver_t ms[RG_MAX_MANEUVER_LIST];                     /* a 0x5202 frame may carry several maneuvers */
             int cnt = rgd_parse_maneuver(pl, pn, ms, RG_MAX_MANEUVER_LIST);
             for (int i = 0; i < cnt; i++) {
-                shim_log("%s 0x5202[%d/%d] idx=%u type=%u dist=%u side=%u road='%s' desc='%s'", src, i, cnt,
-                         ms[i].index, ms[i].type, ms[i].dist_between, ms[i].driving_side, ms[i].after_road, ms[i].desc);
+                vlog("%s 0x5202[%d/%d] idx=%u type=%u angle=%d junction=%u dist=%u side=%u road='%s' desc='%s'", src,
+                     i, cnt, ms[i].index, ms[i].type, ms[i].exit_angle, ms[i].junction_type, ms[i].dist_between,
+                     ms[i].driving_side, ms[i].after_road, ms[i].desc);
                 forward_maneuver(&ms[i]);
             } }
     else if (mid == IAP2_MSG_RG_UPDATE) { g_got_520x = 1;
-            if (opt("CP_RGD_DUMP", 0)) dump_tlvs("5201", pl, pn);
+            if (raw_wanted()) dump_tlvs("5201", pl, pn);
             rg_update_t u; if (rgd_parse_update(pl, pn, &u)) {
-            shim_log("%s 0x5201 update state=%u road='%s' dest='%s' dist=%u", src, u.route_state, u.road, u.dest, u.dist_to_maneuver);
+            /* ~20 a second while guiding: the tap or CP_FWD_LOG only, never unconditionally (it filled the disk) */
+            vlog("%s 0x5201 update state=%u road='%s' dest='%s' dist=%u", src, u.route_state, u.road, u.dest,
+                 u.dist_to_maneuver);
             forward_update(&u); } }
     else if (mid == IAP2_MSG_RG_LANE) { g_got_520x = 1;
-            if (opt("CP_RGD_DUMP", 0)) dump_tlvs("5204", pl, pn);
+            if (raw_wanted()) dump_tlvs("5204", pl, pn);
             rg_laneinfo_t li; if (rgd_parse_lane(pl, pn, &li)) {
-            shim_log("%s 0x5204 lane idx=%u n=%d", src, li.index, li.n);
+            vlog("%s 0x5204 lane idx=%u n=%d", src, li.index, li.n);
             forward_lane(&li); } }
 }
 
@@ -680,7 +761,7 @@ __attribute__((constructor)) static void shim_init(void) {
     real_send   = (snd_fn)real_of("_ZN12NmeTransport4SendEPKhjPj");
     real_recv   = (rcv_fn)real_of("_ZN12NmeTransport4RecvER8NmeArrayIhE");
     if (is_carplay()) {
-        shim_log("=== cpshim v24 (persistent-ready: lifetime-safe + distance/road + anti-boot-loop crash-counter) pid %d enc=%p dec=%p send=%p PATCH=%d SUBSCRIBE=%d crashes=%d FWD=%d ===",
+        shim_log("=== cpshim v25 (exit angle + menu conf + tap) pid %d enc=%p dec=%p send=%p PATCH=%d SUBSCRIBE=%d crashes=%d FWD=%d ===",
                  (int)getpid(), (void*)real_encode, (void*)real_decode, (void*)real_send,
                  opt("CP_RGD_PATCH",0), opt("CP_RGD_SUBSCRIBE",0), read_crashes(), opt("CP_FORWARD",0));
         pthread_t t;

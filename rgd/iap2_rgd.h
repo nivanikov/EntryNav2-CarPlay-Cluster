@@ -55,6 +55,13 @@
 #define RG_MAX_ANGLES 8
 #define RG_MAX_MANEUVER_LIST 8
 
+/* rg_update_t.present: which optional fields this 0x5201 carried. Phones send PARTIAL updates (~20% of them on the
+ * car had no ManeuverList); an absent field means "unchanged", never 0. */
+#define RG_HAS_LIST          0x01u  /* 0x0D ManeuverList with >= 1 entry */
+#define RG_HAS_DIST          0x02u  /* 0x0A DistanceToNextManeuver */
+#define RG_HAS_LANE_INDEX    0x04u  /* 0x10 LaneGuidanceIndex */
+#define RG_HAS_LANE_SHOWING  0x08u  /* 0x12 LaneGuidanceShowing */
+
 typedef struct {
     int      have;
     uint8_t  route_state;      /* 0x01 RouteGuidanceState (0..6) */
@@ -68,6 +75,9 @@ typedef struct {
     int      maneuver_list_n;  /* number of entries parsed from 0x0D */
     uint16_t maneuver_list[RG_MAX_MANEUVER_LIST]; /* full 0x0D ManeuverList, ordered: [0]=current, [1]="then..." */
     char     source[64];       /* 0x13 SourceName */
+    uint16_t lane_index;       /* 0x10 LaneGuidanceIndex: the 0x5204 lane set the phone shows now */
+    uint8_t  lanes_showing;    /* 0x12 LaneGuidanceShowing: 1 = the phone shows a lane row now */
+    unsigned present;          /* RG_HAS_* */
 } rg_update_t;
 
 typedef struct {
@@ -143,5 +153,43 @@ int rgd_parse_lane(const uint8_t* params, size_t n, rg_laneinfo_t* out);
  * project, so its table is Android Auto's, NOT Apple's -- the shim must translate.) For a roundabout EXIT the exit
  * number (1..19) is written to *exit_out, else 0. The shim sends the returned value as the datagram T= field. */
 int rgd_apple_to_aa_type(uint8_t type, uint8_t side, int* exit_out);
+
+/* Refine a plain turn by the maneuver's JunctionElementExitAngle (0x5202 TLV 0x0B): 0 = straight on, the magnitude is
+ * how sharp the turn is (the side always comes from the Apple type; the sign is ignored, as cerary's car-verified MINI
+ * HUD does). Only Apple's left/right turn types (1, 2, 20, 21, 47..50) are refined: |angle| <= 55 -> slight,
+ * >= 125 -> sharp, else a normal turn. Any other type, or an absent angle (1000 / outside -180..180 / |angle| < 10),
+ * keeps aa. */
+int rgd_refine_turn(uint8_t apple_type, int exit_angle, int aa);
+
+/* A 0x5204 lane set as the datagram's L= value: lanes left->right (by position; reverse=1 flips the order), ',' between
+ * lanes, each lane's directions as androidx LaneDirection shape digits, '!' before the direction to take in a lane the
+ * phone marks usable (status >= 1): its highlighted angle, else its first. Angles: 0 = straight, negative = left
+ * (mirror=1 flips the sign). Returns the length; 0 = nothing to show. */
+int rgd_lane_shape(int angle, int mirror);
+int rgd_lane_string(const rg_laneinfo_t* li, int mirror, int reverse, char* out, size_t cap);
+
+/* Lane sets by their 0x5204 index. The phone sends one per upcoming lane junction, often 3-5 in a burst right after a
+ * new maneuver, so a single "latest set" pointed at the wrong junction after every burst and the row vanished.
+ * rgd_lanes_pick() returns the set to show now, or 0:
+ *   - showing (0x5201 LaneGuidanceShowing) 0: none fresh; index (LaneGuidanceIndex) >= 0: the set with that index;
+ *     no index but showing 1: the newest set; neither field ever sent: the newest set that came during cur_man.
+ *   - hold: when nothing fresh matches, the set last picked for this same maneuver, for up to RG_LANE_HOLD_MS after
+ *     it was last picked fresh (a burst, a gap or a flag flicker no longer drops the row before the junction).
+ * Times are wrap-safe uint32 milliseconds. */
+#define RG_LANE_SLOTS   8
+#define RG_LANE_HOLD_MS 120000u
+typedef struct {
+    rg_laneinfo_t set[RG_LANE_SLOTS];
+    int      idx[RG_LANE_SLOTS];   /* 0x5204 index, -1 = empty */
+    int      man[RG_LANE_SLOTS];   /* the current maneuver when it came */
+    unsigned seq[RG_LANE_SLOTS];   /* arrival order */
+    unsigned next_seq;
+    int      held_have, held_man;
+    uint32_t held_ms;
+    rg_laneinfo_t held;
+} rg_lane_cache_t;
+void rgd_lanes_reset(rg_lane_cache_t* c);
+void rgd_lanes_put(rg_lane_cache_t* c, const rg_laneinfo_t* li, int cur_man);
+const rg_laneinfo_t* rgd_lanes_pick(rg_lane_cache_t* c, int cur_man, int showing, int index, int hold, uint32_t now_ms);
 
 #endif
