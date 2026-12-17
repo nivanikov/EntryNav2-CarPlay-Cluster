@@ -29,10 +29,16 @@
 !/pcapstat.py
 !/someip_decode.py
 !/RUNBOOK-aa-oncar.md
+!/kombi/
+!/idrive-app/
+!/cptap.py
+!/video_probe.py
 
 # Belt and braces: never commit these even if inside an allowed folder.
 /.secrets/
 /build/
+/idrive-app/build/
+/kombi/carplay/carplay-kombi
 /mgu-ref/
 /src/
 *.o

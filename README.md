@@ -7,13 +7,23 @@ When you navigate with an iPhone over CarPlay (Apple Maps, Google Maps, Waze…)
 to it and the street name appear on the cluster (DKOMBI2), live from the phone — the slot normally reserved for the
 car's built-in navigation.
 
-> Status: working on a BMW G21 (B47) with EntryNav2 + DKOMBI2 and no head-up display. Direction + distance + street are
-> live from the phone and persist across reboots.
+> Status: working on a BMW G21 (B47) with EntryNav2 + DKOMBI2 and no head-up display. Direction + distance + street,
+> the "then…" arrow and lane guidance are live from the phone and persist across reboots; an iDrive page under
+> **My Vehicle** switches the features on and off.
 
 ![CarPlay maneuver arrow on the EntryNav2 instrument cluster](docs/media/cluster-demo.jpg)
 
 *A roundabout maneuver — "Съезд 2 - Центральный бул." at 150 m — on the instrument cluster, driven live from the
 iPhone, with the CarPlay map on the centre screen.*
+
+![Straight on, then turn right](docs/media/cluster-then-arrow.jpg)
+
+*"Follow the route" 10 m, then a right turn: the secondary ("then…") arrow on the left of the maneuver box.*
+
+| | |
+|---|---|
+| ![CarPlay Cluster under My Vehicle](docs/media/idrive-my-vehicle.jpg) | ![The settings page](docs/media/idrive-settings-menu.jpg) |
+| *My Vehicle → CarPlay на приборке, with the live status on the right* | *The settings, applied within a second* |
 
 ## How it works
 
@@ -22,7 +32,7 @@ iPhone ──CarPlay / iAP2──▶ CARPLAY process ──▶ rgd shim (LD_PREL
                            (stock, Cinemo)      (this repo)                                    (forwarder)              (DKOMBI2)
 ```
 
-Two parts:
+Three parts:
 
 1. **rgd shim** (`rgd/`, this repo) — an `LD_PRELOAD` library injected into the head unit's stock `CARPLAY` process
    (Cinemo iAP2 stack). It (a) declares an iAP2 *Route Guidance Display* component so the phone starts sending
@@ -30,9 +40,13 @@ Two parts:
    (Start / Update / Maneuver / Lanes), and (d) emits a tiny UDP datagram to the forwarder. It is defensive: a bounded
    crash-counter stops it re-subscribing after repeated boot-crashes, so it can never loop the car — CarPlay keeps
    working, with or without arrows.
-2. **carplay-kombi** — the forwarder that turns a datagram into SOME/IP cluster guidance. It is built from the sibling
-   project **[EntryNav2-Android-Auto](https://github.com/Jiraiya43/EntryNav2-Android-Auto)** (the cluster-drawing code
-   is shared). This repo documents the datagram contract rather than bundling that binary.
+2. **carplay-kombi** (`kombi/`) — the forwarder that turns a datagram into SOME/IP cluster guidance. It is built on
+   the cluster code of the sibling project
+   **[EntryNav2-Android-Auto](https://github.com/Jiraiya43/EntryNav2-Android-Auto)**: `kombi/` holds our service and a
+   patch to that project's tag `v0.12.1-rc.4` — see [`kombi/README.md`](kombi/README.md). It steps aside while BMW
+   navigation is guiding, finds the cluster's port from its SOME/IP-SD announcement and writes a status line.
+3. **CarPlay Cluster iDrive page** (`idrive-app/`) — settings under **My Vehicle**: arrows, "then…", lanes (+ mirror /
+   reverse), exact turn angle, yield to BMW navigation. See [`idrive-app/README.md`](idrive-app/README.md).
 
 ### The datagram contract
 
@@ -48,6 +62,8 @@ Two parts:
 | `R` | road / street name |
 | `C` | *(optional)* cue text |
 | `E` | *(optional)* roundabout exit number |
+| `N` | *(optional)* the next ("then…") maneuver's Android Auto type, for the cluster's secondary arrow |
+| `L` | *(optional)* lanes left → right, `,` between lanes, each lane's directions as shape digits `0`–`9`, `!` before the one to take |
 
 Example: `G=1;T=1;U=1;M=280;D=300;R=Hauptstrasse`
 
@@ -62,7 +78,14 @@ cd rgd && make test
 ```
 
 The shim itself (`rgd_shim.c` → `carplay-shim.so`) is cross-compiled with the head unit's armhf toolchain and loaded on
-the car; it is not built here.
+the car; it is not built here:
+
+```sh
+arm-buildroot-linux-gnueabihf-gcc -shared -fPIC -O2 -Wall -march=armv7-a -mfpu=neon -mfloat-abi=hard \
+    rgd/rgd_shim.c rgd/iap2_rgd.c -ldl -lpthread -o carplay-shim.so
+```
+
+`carplay-kombi`: [`kombi/README.md`](kombi/README.md). The iDrive page: [`idrive-app/README.md`](idrive-app/README.md).
 
 ## Install on the car
 
@@ -80,20 +103,22 @@ export HU_PW='…'               # the head unit root password (or put it in .se
   update-layer that loads the shim automatically at every boot, with a one-command rollback.
 - **Recover:** `python recover.py` (black-screen rescue) · `python kstock.py` (force back to stock).
 - **Tune without a restart:** `python cpconf.py KEY=VALUE …` hot-reloads the shim's config (no CARPLAY restart, no
-  iPhone unpair).
+  iPhone unpair) — or use the iDrive page.
+- **Watch it live, nothing written on the car:** `python cptap.py` prints what the shim receives from the phone and
+  sends to the cluster (maneuvers with their exit angle, lanes, "then…"). `python video_probe.py` is a read-only probe
+  of the head unit's video outputs and the SOME/IP services on the wire.
 
 Safety baked in: graceful `SIGTERM` only (never `kill -9`), single-instance deploy, never interrupt a restart
 mid-cycle, and a reboot always falls back to stock.
 
 ## Roadmap
 
-Code is present on both ends; these need on-car `0x52xx` captures to finalise the value mappings:
-
-- lane guidance (which lane to take),
-- "then…" next maneuver,
-- roundabout exit numbers.
-
-A cluster map is a larger, separate investigation.
+- **Junction picture on the cluster.** BMW navigation shows a 460×237 picture of the junction on the cluster as it
+  nears a turn. It is not video: the head unit sends the cluster a bitmap over the same guidance service (format in
+  [`docs/someip-cluster.md`](docs/someip-cluster.md#junction-picture-bitmap)). Next: draw such a picture from the
+  phone's junction angles.
+- **The CarPlay map on the cluster** — an experiment on top of that: the EntryNav2 has a single video output (its own
+  screen), so it would have to be frames sent as pictures.
 
 ## Security & secrets
 

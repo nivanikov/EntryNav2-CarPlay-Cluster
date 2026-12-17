@@ -14,7 +14,9 @@ fill in what it does **not** yet do (the secondary "then…" maneuver and the la
 
 | method | carplay-kombi name | carries |
 |---|---|---|
-| `0x0003` | `kTextMethod` | TEXT model[3] — road / street name (UTF-16) |
+| `0x0003` | `kTextMethod` | `ric_setResource`: TEXT model[3] — road / street name (UTF-16); IMAGE model[11] — the junction picture (below) |
+| `0x0004` | | `ric_initialize`: apply what was sent (after each batch) |
+| `0x0008` | | `ric_disposeResource`: `handle | resource id` (drops an old picture) |
 | `0x0009` | `kRouteMethod` | DESTINATION model[17] (car position, distance counts down), STATE model[33], model[30] |
 | `0x000A` | `kManeuverMethod` | the maneuver: DESCRIPTION model[15], DISTANCE model[29], geometry model[34] |
 | `0x000B` | `kGuidingMethod` | model[7] — guiding/junction container |
@@ -55,7 +57,39 @@ lane models on method **`0x0010`**, but the factory stream here used `0x000B`/`0
 **to confirm the lane method and format, capture a stock drive through a junction that shows lanes** (`stocknav_log.py
 --capture`) and decode the `0x000B`/`0x0010` models.
 
+## Junction picture (bitmap)
+
+The junction "map" BMW navigation shows on the cluster as it nears a turn (grey streets, the white route with its
+arrow, blue nodes, roundabouts) is **a picture the head unit renders and sends**, not video and not vector data. Six of
+them are in the 2026-11-22 capture, 11–31 KB each. The order, all on `0xb006`:
+
+1. `0x0008` disposeResource `000000c8 0b00000i` — the previous picture of that slot;
+2. `0x0003` setResource, model type **11**, id `0x0B00000i` (`i` = 0 for the current maneuver, 1 for the next);
+3. `0x000B` setGuidingData, model[7], whose body refers to `0b00000i` (`ffffffff` = no picture);
+4. `0x0004` initialize.
+
+Image model body: the usual framing to `modelAt@17` (id echo, type echo `0b`), then `u16 width` @22 (460),
+`u16 height` @24 (237), `u32 length` @26, and from @30 the pixels, run-length coded, 4 bytes each **A, R, G, B**:
+
+```
+c = next byte
+c & 0x80  ->  (c & 0x7f) copies of the next pixel
+else      ->  c literal pixels follow
+```
+
+Decoding the six gives exactly 460 × 237 pixels each with every byte used. So the cluster draws any 460×237 picture it
+is sent — the way to a junction picture (or more) for CarPlay. `someip_decode.py <pcap> --images <dir>` writes them
+as PNG (needs Pillow).
+
+## Display sink `0xB009`
+
+The cluster also offers `0xB009` (DisplaySink, `:30503`); BMW navigation keeps it connected, but in the capture it
+carries only SOME/IP magic cookies. On NBT Evo, NBT-AAD uses it as the control side of a cluster video picture whose
+pixels travel over a second video cable; the EntryNav2 has one video output (its own screen: one DRM connector, one
+LayerManager screen 1280×480, no serializer on I²C), so there is no video path to the cluster here.
+
 ## Tools
 
-- `someip_decode.py <pcap> --to-only` — reassembles the TCP stream to the cluster and lists the models.
+- `someip_decode.py <pcap> --to-only` — reassembles the TCP stream to the cluster and lists the models;
+  `--images <dir>` also saves every junction picture as PNG.
 - `python someip_decode.py <pcap> --to-only --payload | grep "svc=0xb006 meth=0x000c"` — the maneuver list over time.

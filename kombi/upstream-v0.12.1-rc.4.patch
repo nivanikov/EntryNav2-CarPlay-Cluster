@@ -1,0 +1,846 @@
+diff --git a/platform/kombi_client.cpp b/platform/kombi_client.cpp
+index c8a9ea6..b0e253a 100644
+--- a/platform/kombi_client.cpp
++++ b/platform/kombi_client.cpp
+@@ -346,6 +346,13 @@ bool ClusterLink::cancel(const RouteGraph& graph, double retryForS, double pause
+     }
+ }
+ 
++void ClusterLink::setPort(uint16_t port) {
++    if (port != port_) {
++        disconnect();
++        port_ = port;
++    }
++}
++
+ void ClusterLink::armEmergencyCancel(const RouteGraph& graph) {
+     g_emergencyArmed = 0;
+     std::vector<Request> requests;
+diff --git a/platform/kombi_client.hpp b/platform/kombi_client.hpp
+index d6e8e86..0a54657 100644
+--- a/platform/kombi_client.hpp
++++ b/platform/kombi_client.hpp
+@@ -43,6 +43,9 @@ public:
+ 
+     void disconnect();
+     void setTimeoutMs(int ms) { timeoutMs_ = ms; }
++    // Another port for the next connections (the cluster announced it); the shared connection closes.
++    void setPort(uint16_t port);
++    uint16_t port() const { return port_; }
+ 
+     // Writes the bytes emergencyCancel() sends; once the graph is known, never at the same time as itself.
+     void armEmergencyCancel(const RouteGraph& graph);
+diff --git a/platform/kombi_graph.cpp b/platform/kombi_graph.cpp
+index b857016..a924a77 100644
+--- a/platform/kombi_graph.cpp
++++ b/platform/kombi_graph.cpp
+@@ -268,7 +268,15 @@ Request RouteGraph::copied(size_t templateIndex) const {
+ bool RouteGraph::patch(Request& r, const ClusterManeuver& m) const {
+     Bytes& b = r.body;
+     writeBE32(&b[kHandleAt], handle_);
+-    if (modelIndex(b) != 0) {
++    const uint32_t idx = modelIndex(b);
++    if (idx == 1) {  // the secondary ("then...") maneuver: point its arrow at the next maneuver, else keep the template
++        if (m.secondDirection >= 0 && isModel(r, kManeuverMethod, kDescriptionModel) && b.size() > kDirectionAt &&
++            b[kTypeEchoAt] == kDescriptionModel) {
++            b[kDirectionAt] = static_cast<uint8_t>(m.secondDirection);
++        }
++        return true;
++    }
++    if (idx != 0) {
+         return true;
+     }
+     if (isModel(r, kManeuverMethod, kDescriptionModel)) {
+@@ -309,11 +317,17 @@ bool RouteGraph::routeStart(const ClusterManeuver& m, std::vector<Request>& out,
+     const size_t count = singleManeuver_ ? kSingleManeuverCount : tmpl::phase_b_count;
+     out.reserve(count);
+     for (size_t i = 0; i < count; ++i) {
+-        out.push_back(copied(i));
+-        if (!patch(out.back(), m)) {
++        Request r = copied(i);
++        // Hide the secondary ("then...") arrow when there is no reliable next maneuver (kHideSecond): drop the
++        // upcoming maneuvers' own models so the cluster shows only maneuver 0 instead of a stale/straight arrow.
++        if (m.secondDirection == kHideSecond && r.method == kManeuverMethod && modelIndex(r.body) >= 1) {
++            continue;
++        }
++        if (!patch(r, m)) {
+             out.clear();
+             return false;
+         }
++        out.push_back(r);
+     }
+     return m.lanes.empty() || addLanes(out, m.lanes, section);
+ }
+diff --git a/platform/kombi_graph.hpp b/platform/kombi_graph.hpp
+index c51de26..3f3f620 100644
+--- a/platform/kombi_graph.hpp
++++ b/platform/kombi_graph.hpp
+@@ -32,14 +32,22 @@ namespace evo {
+ namespace kombi {
+ 
+ // Maneuver 0 as the cluster shows it.
++// ClusterManeuver::secondDirection when there is no next maneuver.
++enum SecondArrow {
++    kHideSecond = -1,  // no "then..." arrow: the upcoming maneuvers' models are left out of the graph
++    kKeepSecond = -2,  // the template's own "then..." arrow
++};
++
+ struct ClusterManeuver {
+     int direction;         // Direction
+     std::string road;      // "" keeps the template's
+     std::string distance;  // "" keeps the template's
+     int unit;              // ClusterUnit; negative (kNoClusterUnit) keeps the template's byte
+     ClusterLanes lanes;    // empty: no lane row
+-    ClusterManeuver(int dir, const std::string& r, const std::string& d, int u, const ClusterLanes& l = ClusterLanes())
+-        : direction(dir), road(r), distance(d), unit(u), lanes(l) {}
++    int secondDirection;   // the "then..." maneuver's Direction for the cluster's secondary arrow, else a SecondArrow
++    ClusterManeuver(int dir, const std::string& r, const std::string& d, int u, const ClusterLanes& l = ClusterLanes(),
++                    int second = kKeepSecond)
++        : direction(dir), road(r), distance(d), unit(u), lanes(l), secondDirection(second) {}
+ };
+ 
+ // The stretch of route where the cluster shows maneuver 0's lane row: it ends at the maneuver, at route position
+diff --git a/platform/kombi_guide.cpp b/platform/kombi_guide.cpp
+index 8a45f2b..02f07f7 100644
+--- a/platform/kombi_guide.cpp
++++ b/platform/kombi_guide.cpp
+@@ -16,6 +16,11 @@ const size_t kMaxRoadChars = 40;  // the cluster shows far fewer
+ const size_t kMaxDistanceChars = 8;
+ const double kMetresPerMile = 1609.344;
+ const double kPositionStepM = 1.0;  // a smaller move sends no new route position
++
++// The cluster's "then..." arrow for the maneuver after m, else a SecondArrow.
++int secondArrow(const Maneuver& m, bool hide) {
++    return m.secondType >= 0 ? clusterDirection(m.secondType) : (hide ? kHideSecond : kKeepSecond);
++}
+ }  // namespace
+ 
+ GuideSettings::GuideSettings()
+@@ -30,7 +35,8 @@ GuideSettings::GuideSettings()
+       lanes(true),
+       laneGraphEveryS(3.0),
+       lanePositionEveryS(1.0),
+-      inPlace(kInPlace) {}
++      inPlace(kInPlace),
++      hideSecond(false) {}
+ 
+ Guide::Guide(const RouteGraph& graph, GuideOutput& output, const GuideSettings& settings)
+     : graph_(graph),
+@@ -40,6 +46,7 @@ Guide::Guide(const RouteGraph& graph, GuideOutput& output, const GuideSettings&
+       graphAt_(0),
+       rebuildNext_(false),
+       inPlaceOk_(true),
++      shownSecond_(kKeepSecond),
+       distanceAt_(0),
+       hasSection_(false),
+       hasPosition_(false),
+@@ -77,7 +84,11 @@ void Guide::step(const Maneuver* next, double now, const char* whyNone) {
+     // Phones add, highlight again or drop lanes as the junction nears: the same maneuver's graph goes again with the
+     // new row (what was proven on the car).
+     const bool lanesChanged = !newTurn && lanes != shownLanes_ && now - graphAt_ >= settings_.laneGraphEveryS;
+-    if (newTurn || lanesChanged) {
++    // The "then..." arrow goes only with the whole route start (an update in place carries maneuver 0 alone): a new
++    // next maneuver on the same turn sends the graph again, at most as often as a lane change does.
++    const bool secondChanged =
++        !newTurn && secondArrow(m, settings_.hideSecond) != shownSecond_ && now - graphAt_ >= settings_.laneGraphEveryS;
++    if (newTurn || lanesChanged || secondChanged) {
+         show(m, lanes, newTurn, lanesChanged, now);
+         return;
+     }
+@@ -167,7 +178,7 @@ void Guide::fitForCluster(Maneuver& m) const {
+     const int exit = roundaboutExit(m);
+     if (exit > 0) {  // on the road line: the template has no roundabout model
+         char label[24];
+-        snprintf(label, sizeof(label), "Sortie %d", exit);
++        snprintf(label, sizeof(label), "Съезд %d", exit);
+         m.road = m.road.empty() ? std::string(label) : std::string(label) + " - " + m.road;
+     }
+     m.road = utf8Prefix(m.road.empty() ? std::string(" ") : m.road, kMaxRoadChars);
+@@ -176,19 +187,22 @@ void Guide::fitForCluster(Maneuver& m) const {
+ 
+ void Guide::show(const Maneuver& m, const ClusterLanes& lanes, bool newTurn, bool lanesChanged, double now) {
+     const int direction = clusterDirection(m.type), unit = clusterUnit(m.distanceUnit);
++    const int secondDir = secondArrow(m, settings_.hideSecond);  // the "then..." arrow
++    // An update in place leaves maneuver 1 as it is on the cluster: a different "then..." arrow needs the whole graph.
++    const bool secondMoved = secondDir != shownSecond_;
+     const std::string laneNote = !lanes.empty() || lanesChanged ? " | lanes " + describeLanes(lanes) : std::string();
+     if (newTurn && isRoundabout(m.type)) {
+         ELOG(kTag, "roundabout: exit field %d, angle %s%d, cue '%s' -> exit shown %d", m.exitNumber,
+              m.hasExitAngle ? "" : "missing ", m.hasExitAngle ? static_cast<int>(m.exitAngle) : 0, m.cue.c_str(),
+              roundaboutExit(m));
+     }
+-    ELOG(kTag, "%s type %d -> direction %d | %s %s | road '%s'%s", newTurn ? "SHOW" : "LANES", m.type, direction,
+-         m.distanceText.c_str(), clusterUnitName(unit), m.road.c_str(), laneNote.c_str());
+-    const ClusterManeuver shown(direction, m.road, m.distanceText, unit, lanes);
++    ELOG(kTag, "%s type %d -> direction %d, then %d | %s %s | road '%s'%s", newTurn ? "SHOW" : "UPDATE", m.type,
++         direction, secondDir, m.distanceText.c_str(), clusterUnitName(unit), m.road.c_str(), laneNote.c_str());
++    const ClusterManeuver shown(direction, m.road, m.distanceText, unit, lanes, secondDir);
+     std::vector<Request> requests;
+     LaneSection section;
+     bool sent = false;
+-    if (showing_ && !rebuildNext_ && inPlaceOk_ && settings_.inPlace > GuideSettings::kFullGraphs &&
++    if (showing_ && !rebuildNext_ && !secondMoved && inPlaceOk_ && settings_.inPlace > GuideSettings::kFullGraphs &&
+         graph_.maneuverUpdate(shown, settings_.inPlace != GuideSettings::kInPlaceWithoutGuiding, requests, &section)) {
+         keepSection(lanes, section);
+         const SendOutcome outcome = deliver("maneuver", requests, false);
+@@ -217,6 +231,7 @@ void Guide::show(const Maneuver& m, const ClusterLanes& lanes, bool newTurn, boo
+     }
+     rebuildNext_ = false;
+     showing_ = true;
++    shownSecond_ = secondDir;
+     shown_ = m;
+     lastDistance_ = m;
+     distanceAt_ = now;
+@@ -336,6 +351,7 @@ void Guide::forget() {
+     hasPosition_ = false;
+     rebuildNext_ = false;
+     inPlaceOk_ = true;
++    shownSecond_ = kKeepSecond;
+ }
+ 
+ }  // namespace kombi
+diff --git a/platform/kombi_guide.hpp b/platform/kombi_guide.hpp
+index cf15fc6..4b0ef8a 100644
+--- a/platform/kombi_guide.hpp
++++ b/platform/kombi_guide.hpp
+@@ -7,6 +7,8 @@
+ //   next maneuver            -> maneuver 0 updated in place (the factory's update block, the route stays); the whole
+ //                               route start after a gap in the guidance (a reroute) or once the cluster refused an
+ //                               update in place, until the next clear
++//   a new "then..." arrow    -> the whole route start (an update in place carries maneuver 0 alone); on the same
++//                               maneuver at most every laneGraphEveryS
+ //   lanes added or changed   -> the same, at most every laneGraphEveryS; then a route position the cluster checks the
+ //                               lane row against, at most every lanePositionEveryS and only when it moved by 1 m
+ //   no guidance for graceS   -> the factory cancel (the arrow is cleared)
+@@ -43,6 +45,7 @@ struct GuideSettings {
+     double laneGraphEveryS;     // a lane change on the same maneuver sends a new graph at most this often
+     double lanePositionEveryS;  // the route position for the lane row at most this often
+     int inPlace;                // InPlace: how a new maneuver reaches a route already shown
++    bool hideSecond;            // no next maneuver from the phone: no "then..." arrow (else the template's)
+ 
+     GuideSettings();
+ };
+@@ -112,6 +115,7 @@ private:
+     double graphAt_;           // when the last graph went
+     bool rebuildNext_;         // the next maneuver gets the whole route start: there was a gap in the guidance
+     bool inPlaceOk_;           // false once the cluster refused an update in place, until the next clear
++    int shownSecond_;          // the "then..." arrow on the cluster: a Direction, else a SecondArrow
+     Maneuver lastDistance_;
+     double distanceAt_;
+     Since gap_;         // no guidance
+diff --git a/platform/kombi_phone.cpp b/platform/kombi_phone.cpp
+index 54480f8..1bd18f0 100644
+--- a/platform/kombi_phone.cpp
++++ b/platform/kombi_phone.cpp
+@@ -230,6 +230,7 @@ void readTurnDistance(const Fields& event, Maneuver& m) {
+ 
+ Maneuver::Maneuver()
+     : type(0),
++      secondType(-1),
+       exitNumber(-1),
+       hasExitAngle(false),
+       exitAngle(0),
+diff --git a/platform/kombi_phone.hpp b/platform/kombi_phone.hpp
+index 9a61f25..9843dd2 100644
+--- a/platform/kombi_phone.hpp
++++ b/platform/kombi_phone.hpp
+@@ -58,6 +58,7 @@ using PhoneLane = std::vector<LaneShape>;
+ // The next maneuver, in the phone's terms.
+ struct Maneuver {
+     int type;
++    int secondType;    // the maneuver after this one (the "then..." preview); -1 when there is none
+     std::string road;
+     std::string cue;  // the step's instruction, its first text
+     int exitNumber;   // NavigationManeuver's roundabout exit number as sent; -1 when absent
+diff --git a/tests/fixtures/kombi-golden.txt b/tests/fixtures/kombi-golden.txt
+index ee166fe..491e87a 100644
+--- a/tests/fixtures/kombi-golden.txt
++++ b/tests/fixtures/kombi-golden.txt
+@@ -3006,7 +3006,7 @@ t=0.000
+   c1 0004 #65
+   c1 0005 #66
+   c1 0006 #67
+-  c1 0007 #267 0003:000000c803000000030000002f000000040300000003656e00000024feff0053006f0072007400690065002000320020002d0020005200550045002000410000
++  c1 0007 #267 0003:000000c803000000030000002d000000040300000003656e00000022feff0421044a043504370434002000320020002d0020005200550045002000410000
+   c1 0008 #69
+   c1 0009 #70
+   c1 000a #155
+@@ -3099,7 +3099,7 @@ t=0.000
+   c1 0061 #117
+   state shown=1 sent=1 stop=0 cancel=1
+ t=1.000
+-  c1 0062 #268 0003:000000c803000000030000001f000000040300000003656e00000014feff0053006f0072007400690065002000330000
++  c1 0062 #268 0003:000000c803000000030000001d000000040300000003656e00000012feff0421044a043504370434002000330000
+   c1 0063 #69
+   c1 0064 #70
+   c1 0065 #83
+@@ -3109,7 +3109,7 @@ t=1.000
+   c1 0069 #74
+   c1 006a #75
+ t=2.000
+-  c1 006b #269 0003:000000c803000000030000002f000000040300000003656e00000024feff0053006f0072007400690065002000320020002d0020005200550045002000420000
++  c1 006b #269 0003:000000c803000000030000002d000000040300000003656e00000022feff0421044a043504370434002000320020002d0020005200550045002000420000
+   c1 006c #69
+   c1 006d #70
+   c1 006e #83
+@@ -3119,7 +3119,7 @@ t=2.000
+   c1 0072 #74
+   c1 0073 #75
+ t=3.000
+-  c1 0074 #270 0003:000000c8030000000300000033000000040300000003656e00000028feff0053006f0072007400690065002000320020002d0020004d00410049004e0020005300540000
++  c1 0074 #270 0003:000000c8030000000300000031000000040300000003656e00000026feff0421044a043504370434002000320020002d0020004d00410049004e0020005300540000
+   c1 0075 #69
+   c1 0076 #70
+   c1 0077 #83
+@@ -3129,7 +3129,7 @@ t=3.000
+   c1 007b #74
+   c1 007c #75
+ t=4.000
+-  c1 007d #271 0003:000000c8030000000300000027000000040300000003656e0000001cfeff0053006f0072007400690065002000330020002d002000580000
++  c1 007d #271 0003:000000c8030000000300000025000000040300000003656e0000001afeff0421044a043504370434002000330020002d002000580000
+   c1 007e #69
+   c1 007f #70
+   c1 0080 #83
+@@ -3139,7 +3139,7 @@ t=4.000
+   c1 0084 #74
+   c1 0085 #75
+ t=5.000
+-  c1 0086 #272 0003:000000c803000000030000002f000000040300000003656e00000024feff0053006f0072007400690065002000330020002d00200052004f0055005400450000
++  c1 0086 #272 0003:000000c803000000030000002d000000040300000003656e00000022feff0421044a043504370434002000330020002d00200052004f0055005400450000
+   c1 0087 #69
+   c1 0088 #70
+   c1 0089 #83
+@@ -3159,7 +3159,7 @@ t=6.000
+   c1 0096 #74
+   c1 0097 #75
+ t=7.000
+-  c1 0098 #274 0003:000000c8030000000300000027000000040300000003656e0000001cfeff0053006f0072007400690065002000310020002d002000520000
++  c1 0098 #274 0003:000000c8030000000300000025000000040300000003656e0000001afeff0421044a043504370434002000310020002d002000520000
+   c1 0099 #69
+   c1 009a #70
+   c1 009b #83
+@@ -3179,7 +3179,7 @@ t=8.000
+   c1 00a8 #74
+   c1 00a9 #75
+ t=9.000
+-  c1 00aa #275 0003:000000c8030000000300000029000000040300000003656e0000001efeff0053006f00720074006900650020003100320020002d002000520000
++  c1 00aa #275 0003:000000c8030000000300000027000000040300000003656e0000001cfeff0421044a0435043704340020003100320020002d002000520000
+   c1 00ab #69
+   c1 00ac #70
+   c1 00ad #83
+@@ -3189,7 +3189,7 @@ t=9.000
+   c1 00b1 #74
+   c1 00b2 #75
+ t=10.000
+-  c1 00b3 #276 0003:000000c803000000030000005f000000040300000003656e00000054feff0053006f0072007400690065002000350020002d0020004100420043004400450046004700480049004a004b004c004d004e004f0050005100520053005400550056005700580059005a0020004100420000
++  c1 00b3 #276 0003:000000c803000000030000005f000000040300000003656e00000054feff0421044a043504370434002000350020002d0020004100420043004400450046004700480049004a004b004c004d004e004f0050005100520053005400550056005700580059005a00200041004200430000
+   c1 00b4 #69
+   c1 00b5 #70
+   c1 00b6 #83
+@@ -3209,7 +3209,7 @@ t=11.000
+   c1 00c3 #74
+   c1 00c4 #75
+ t=12.000
+-  c1 00c5 #278 0003:000000c8030000000300000027000000040300000003656e0000001cfeff0053006f0072007400690065002000320020002d002000520000
++  c1 00c5 #278 0003:000000c8030000000300000025000000040300000003656e0000001afeff0421044a043504370434002000320020002d002000520000
+   c1 00c6 #69
+   c1 00c7 #70
+   c1 00c8 #83
+@@ -3219,7 +3219,7 @@ t=12.000
+   c1 00cc #74
+   c1 00cd #75
+ t=13.000
+-  c1 00ce #279 0003:000000c8030000000300000027000000040300000003656e0000001cfeff0053006f0072007400690065002000390020002d002000520000
++  c1 00ce #279 0003:000000c8030000000300000025000000040300000003656e0000001afeff0421044a043504370434002000390020002d002000520000
+   c1 00cf #69
+   c1 00d0 #70
+   c1 00d1 #83
+@@ -3249,7 +3249,7 @@ t=15.000
+   c1 00e7 #74
+   c1 00e8 #75
+ t=16.000
+-  c1 00e9 #280 0003:000000c8030000000300000027000000040300000003656e0000001cfeff0053006f0072007400690065002000360020002d002000520000
++  c1 00e9 #280 0003:000000c8030000000300000025000000040300000003656e0000001afeff0421044a043504370434002000360020002d002000520000
+   c1 00ea #69
+   c1 00eb #70
+   c1 00ec #83
+diff --git a/tests/kombi_test_util.hpp b/tests/kombi_test_util.hpp
+index b1a7aea..f4d2649 100644
+--- a/tests/kombi_test_util.hpp
++++ b/tests/kombi_test_util.hpp
+@@ -242,7 +242,17 @@ inline std::string textIn(const Bytes& b, int* after = nullptr) {
+             const size_t end = mark + b[mark - 1];
+             std::string s;
+             for (size_t k = mark + 2; k + 2 < end && k + 1 < b.size(); k += 2) {
+-                s += static_cast<char>(b[k + 1]);
++                const unsigned u = static_cast<unsigned>(b[k]) << 8 | b[k + 1];  // UTF-16BE -> UTF-8 (BMP)
++                if (u < 0x80) {
++                    s += static_cast<char>(u);
++                } else if (u < 0x800) {
++                    s += static_cast<char>(0xC0 | u >> 6);
++                    s += static_cast<char>(0x80 | (u & 0x3F));
++                } else {
++                    s += static_cast<char>(0xE0 | u >> 12);
++                    s += static_cast<char>(0x80 | (u >> 6 & 0x3F));
++                    s += static_cast<char>(0x80 | (u & 0x3F));
++                }
+             }
+             if (after) {
+                 *after = end < b.size() ? b[end] : -1;
+diff --git a/tests/test_kombi_guide.cpp b/tests/test_kombi_guide.cpp
+index 9ac95f5..98bc0af 100644
+--- a/tests/test_kombi_guide.cpp
++++ b/tests/test_kombi_guide.cpp
+@@ -255,9 +255,9 @@ void distancesAndNames() {
+         // The roundabout exit on the road line.
+         Rig r;
+         r.tick(0, Step(34, "RUE A").cue("Au rond-point, prenez la 2e sortie").angle(90), 300, "0.2", 5);
+-        CHECK(r.lastRoad() == "Sortie 2 - RUE A");
++        CHECK(r.lastRoad() == "Съезд 2 - RUE A");
+         r.tick(1, Step(34, "").cue("prenez la 3e sortie").angle(90), 300, "0.2", 5);
+-        CHECK(r.lastRoad() == "Sortie 3");
++        CHECK(r.lastRoad() == "Съезд 3");
+     }
+ }
+ 
+@@ -427,6 +427,59 @@ void lanesInPlace() {
+     CHECK(r.count() == 128 + 1 && r.out.sent.back().method == 0x000A);
+ }
+ 
++// The "then..." arrow (maneuver 1's description, byte 33) goes only with the whole route start: a new one re-sends it.
++int lastSecondArrow(const Rig& r) {
++    for (size_t i = r.out.sent.size(); i-- > 0;) {
++        const Request& q = r.out.sent[i];
++        if (q.method == 0x000A && modelType(q.body) == 15 && modelIndex(q.body) == 1) {
++            return q.body.size() > 33 ? q.body[33] : -2;
++        }
++    }
++    return -1;
++}
++
++Maneuver turn(int type, const char* road, int second) {
++    Maneuver m;
++    m.type = type;
++    m.secondType = second;
++    m.road = road;
++    m.distanceText = "0.4";
++    m.distanceUnit = 5;
++    m.hasMetres = true;
++    m.metres = 600;
++    return m;
++}
++
++void secondArrows() {
++    GuideSettings s = inPlace();
++    s.hideSecond = true;
++    Rig r(s);
++    Maneuver m = turn(8, "MAIN ST", -1);
++    r.guide.step(&m, 0);
++    const size_t first = r.count();
++    CHECK(first > 9 && r.out.batches.size() == 1 && lastSecondArrow(r) == -1);  // no next: no maneuver 1 at all
++    m = turn(8, "MAIN ST", 7);
++    r.guide.step(&m, 1);
++    CHECK(r.count() == first);  // a new "then..." on the same turn waits as a lane change does
++    r.guide.step(&m, 4);
++    CHECK(r.out.batches.size() == 2 && r.out.batches[1] > 9 && lastSecondArrow(r) == kLeft);  // the whole graph
++    r.guide.step(&m, 8);
++    CHECK(r.out.batches.size() == 2);  // nothing changed
++    m = turn(7, "OAK AVE", 7);
++    r.guide.step(&m, 9);
++    CHECK(r.out.batches.size() == 3 && r.shape(r.count() - 9, r.count()) == kUpdateBlock);  // same arrow: in place
++    m = turn(8, "ELM ST", 8);
++    r.guide.step(&m, 10);
++    CHECK(r.out.batches.size() == 4 && r.out.batches[3] > 9 && lastSecondArrow(r) == kRight);  // new turn, new then
++    m = turn(5, "PINE RD", -1);
++    const size_t before = r.count();
++    r.guide.step(&m, 11);
++    CHECK(r.out.batches.size() == 5 && r.out.batches[4] > 9);
++    for (size_t i = before; i < r.count(); ++i) {  // no next any more: maneuver 1 left out of the graph
++        CHECK(!(r.out.sent[i].method == 0x000A && modelIndex(r.out.sent[i].body) >= 1));
++    }
++}
++
+ }  // namespace
+ 
+ int main() {
+@@ -437,6 +490,7 @@ int main() {
+     approach();
+     lanesWithGraphs();
+     lanesInPlace();
+-    puts("PASS kombi guide: in place and whole graphs, distances, lanes and positions, grace, approach, refusals");
++    secondArrows();
++    puts("PASS kombi guide: in place, whole graphs, distances, lanes, then-arrows, grace, approach, refusals");
+     return 0;
+ }
+diff --git a/platform/ipv4_udp.hpp b/platform/ipv4_udp.hpp
+new file mode 100644
+index 0000000..a7d6c95
+--- /dev/null
++++ b/platform/ipv4_udp.hpp
+@@ -0,0 +1,56 @@
++// Copyright (c) 2026 Jiraiya43
++// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
++// The datagrams of the read-only AF_PACKET copies (touchscreen, cluster offers): IPv4/UDP view, Wi-Fi interfaces.
++#ifndef ENTRY_AAD_PLATFORM_IPV4_UDP_HPP
++#define ENTRY_AAD_PLATFORM_IPV4_UDP_HPP
++
++#include <stddef.h>
++#include <stdint.h>
++#include <string.h>
++
++namespace evo {
++
++// IPv4 packet starting at the network header (AF_PACKET SOCK_DGRAM). Fragments are refused.
++struct UdpView {
++    uint32_t src;
++    uint16_t sport;
++    uint16_t dport;
++    const uint8_t* data;
++    size_t len;
++};
++
++inline bool parseIpv4Udp(const uint8_t* p, size_t n, UdpView& out) {
++    if (!p || n < 20 || (p[0] >> 4) != 4) {
++        return false;
++    }
++    const size_t ihl = static_cast<size_t>(p[0] & 0x0f) * 4;
++    const size_t total = (static_cast<size_t>(p[2]) << 8) | p[3];
++    if (ihl < 20 || total < ihl + 8 || total > n || p[9] != 17) {
++        return false;
++    }
++    if (((static_cast<unsigned>(p[6]) << 8) | p[7]) & 0x3fff) {
++        return false;  // MF flag or fragment offset
++    }
++    const uint8_t* u = p + ihl;
++    const size_t ulen = (static_cast<size_t>(u[4]) << 8) | u[5];
++    if (ulen < 8 || ihl + ulen > total) {
++        return false;
++    }
++    out.src = (static_cast<uint32_t>(p[12]) << 24) | (static_cast<uint32_t>(p[13]) << 16) |
++              (static_cast<uint32_t>(p[14]) << 8) | p[15];
++    out.sport = static_cast<uint16_t>((u[0] << 8) | u[1]);
++    out.dport = static_cast<uint16_t>((u[2] << 8) | u[3]);
++    out.data = u + 8;
++    out.len = ulen - 8;
++    return true;
++}
++
++// A Wi-Fi interface by its name: the car's access point (wlan0), its Wi-Fi Direct group (wlan1, p2p-*). Neither the
++// touchscreen nor the cluster is ever behind one.
++inline bool isWifiInterface(const char* name) {
++    return name && (strncmp(name, "wlan", 4) == 0 || strncmp(name, "p2p", 3) == 0);
++}
++
++}  // namespace evo
++
++#endif
+diff --git a/platform/kombi_offer.cpp b/platform/kombi_offer.cpp
+new file mode 100644
+index 0000000..bf00265
+--- /dev/null
++++ b/platform/kombi_offer.cpp
+@@ -0,0 +1,230 @@
++// Copyright (c) 2026 Jiraiya43
++// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
++// The cluster's SOME/IP-SD offers of the route-guidance service: reading them, and the read-only copy they come from.
++#include "kombi_offer.hpp"
++
++#include <arpa/inet.h>
++#include <linux/filter.h>
++#include <linux/if_ether.h>
++#include <linux/if_packet.h>
++#include <net/if.h>
++#include <poll.h>
++#include <sys/socket.h>
++#include <unistd.h>
++
++#include <cerrno>
++#include <cstring>
++#include <vector>
++
++#include "ipv4_udp.hpp"
++#include "kombi_someip.hpp"
++
++namespace evo {
++namespace kombi {
++
++namespace {
++
++const uint16_t kSdService = 0xFFFF;  // SOME/IP-SD: message id 0xFFFF8100
++const uint16_t kSdMethod = 0x8100;
++const uint8_t kOfferEntry = 0x01;    // OfferService, a stop offer when its TTL is 0 (0x00 is FindService)
++const uint8_t kIpv4Endpoint = 0x04;  // option: length 9, reserved, IPv4 address, reserved, L4 protocol, port
++const uint8_t kTcp = 0x06;
++const size_t kEntrySize = 16;
++
++uint16_t be16(const uint8_t* p) {
++    return static_cast<uint16_t>((p[0] << 8) | p[1]);
++}
++
++// One SD message's body (after the 16-byte SOME/IP header). news keeps its value when nothing is said.
++void readSd(const uint8_t* b, size_t n, uint32_t cluster, OfferNews* news, uint16_t* port) {
++    // flags, reserved[3], entries length, entries, options length, options
++    if (n < 12) {
++        return;
++    }
++    const size_t entriesSize = readBE32(b + 4);
++    if (entriesSize > n - 12) {
++        return;
++    }
++    const uint8_t* entries = b + 8;
++    const size_t optionsSize = readBE32(entries + entriesSize);
++    if (optionsSize > n - 12 - entriesSize) {
++        return;
++    }
++    const uint8_t* options = entries + entriesSize + 4;
++    std::vector<size_t> at;  // where each option starts, by its index
++    for (size_t o = 0; o + 3 <= optionsSize;) {
++        const size_t length = be16(options + o);  // what follows the type byte
++        if (length > optionsSize - o - 3) {
++            break;
++        }
++        at.push_back(o);
++        o += 3 + length;
++    }
++    for (size_t e = 0; e + kEntrySize <= entriesSize; e += kEntrySize) {
++        const uint8_t* q = entries + e;
++        if (q[0] != kOfferEntry || be16(q + 4) != kGuidanceService) {
++            continue;
++        }
++        if ((readBE32(q + 8) & 0xFFFFFF) == 0) {
++            *news = kWithdrawn;
++            continue;
++        }
++        // Two runs of options: first index q[1] with q[3] >> 4 options, second index q[2] with q[3] & 15 options.
++        const size_t runs[2][2] = {{q[1], static_cast<size_t>(q[3] >> 4)}, {q[2], static_cast<size_t>(q[3] & 15)}};
++        uint16_t found = 0;
++        for (int r = 0; r < 2 && !found; ++r) {
++            for (size_t k = 0; k < runs[r][1] && !found; ++k) {
++                const size_t index = runs[r][0] + k;
++                if (index >= at.size()) {
++                    break;
++                }
++                const uint8_t* o = options + at[index];
++                if (o[2] != kIpv4Endpoint || be16(o) != 9) {
++                    continue;
++                }
++                const uint8_t* d = o + 4;  // IPv4[4] reserved[1] protocol[1] port[2]
++                if (readBE32(d) == cluster && d[5] == kTcp && be16(d + 6) != 0) {
++                    found = be16(d + 6);
++                }
++            }
++        }
++        if (found) {
++            *news = kOffered;
++            *port = found;
++        }
++    }
++}
++
++}  // namespace
++
++OfferNews readGuidanceOffer(const uint8_t* payload, size_t size, uint32_t cluster, uint16_t* port) {
++    OfferNews news = kNoNews;
++    uint16_t offered = 0;
++    // One datagram may carry several SOME/IP messages; a message cut short ends the reading.
++    while (payload && size >= kHeaderSize) {
++        const Header h = decodeHeader(payload);
++        if (h.length < 8 || h.length > size - 8) {
++            break;
++        }
++        const size_t total = 8 + static_cast<size_t>(h.length);
++        if (h.service == kSdService && h.method == kSdMethod && payload[12] == 1) {
++            readSd(payload + kHeaderSize, total - kHeaderSize, cluster, &news, &offered);
++        }
++        payload += total;
++        size -= total;
++    }
++    if (news == kOffered && port) {
++        *port = offered;
++    }
++    return news;
++}
++
++OfferTap::OfferTap(const std::string& clusterAddress) : cluster_(0), fd_(-1), port_(0) {
++    struct in_addr a;
++    if (inet_pton(AF_INET, clusterAddress.c_str(), &a) == 1) {
++        cluster_ = ntohl(a.s_addr);
++    }
++}
++
++OfferTap::~OfferTap() {
++    if (fd_ >= 0) {
++        close(fd_);
++    }
++}
++
++bool OfferTap::open() {
++    if (fd_ >= 0) {
++        return true;
++    }
++    if (!cluster_) {
++        why_ = "the cluster's address is not IPv4";
++        return false;
++    }
++    fd_ = socket(PF_PACKET, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, htons(ETH_P_IP));
++    if (fd_ < 0) {
++        why_ = std::string("AF_PACKET: ") + strerror(errno);
++        return false;
++    }
++    // IPv4/UDP from the cluster, not a fragment, destination port 30490 (offsets from the network header).
++    struct sock_filter code[] = {
++        {BPF_LD | BPF_B | BPF_ABS, 0, 0, 9},
++        {BPF_JMP | BPF_JEQ | BPF_K, 0, 8, 17},
++        {BPF_LD | BPF_W | BPF_ABS, 0, 0, 12},
++        {BPF_JMP | BPF_JEQ | BPF_K, 0, 6, cluster_},
++        {BPF_LD | BPF_H | BPF_ABS, 0, 0, 6},
++        {BPF_JMP | BPF_JSET | BPF_K, 4, 0, 0x3fff},
++        {BPF_LDX | BPF_B | BPF_MSH, 0, 0, 0},
++        {BPF_LD | BPF_H | BPF_IND, 0, 0, 2},
++        {BPF_JMP | BPF_JEQ | BPF_K, 0, 1, kSdPort},
++        {BPF_RET | BPF_K, 0, 0, 0xffff},
++        {BPF_RET | BPF_K, 0, 0, 0},
++    };
++    struct sock_fprog prog;
++    prog.len = sizeof(code) / sizeof(code[0]);
++    prog.filter = code;
++    if (setsockopt(fd_, SOL_SOCKET, SO_ATTACH_FILTER, &prog, sizeof(prog)) != 0) {
++        why_ = std::string("BPF filter: ") + strerror(errno);
++        close(fd_);
++        fd_ = -1;
++        return false;
++    }
++    // Packets queued before the filter was attached are checked again by readQueued(); drop them anyway.
++    uint8_t junk[64];
++    while (recv(fd_, junk, sizeof(junk), MSG_DONTWAIT) > 0) {
++    }
++    why_.clear();
++    return true;
++}
++
++uint16_t OfferTap::offeredPort(int waitMs) {
++    if (fd_ < 0) {
++        return port_;
++    }
++    struct pollfd p;
++    p.fd = fd_;
++    p.events = POLLIN;
++    p.revents = 0;
++    if (poll(&p, 1, waitMs > 0 ? waitMs : 0) > 0 && (p.revents & POLLIN)) {
++        readQueued();
++    }
++    return port_;
++}
++
++// Reads every queued datagram: the latest offer or stop offer decides.
++void OfferTap::readQueued() {
++    uint8_t buf[2048];
++    for (;;) {
++        struct sockaddr_ll from;
++        socklen_t size = sizeof(from);
++        const ssize_t got =
++            recvfrom(fd_, buf, sizeof(buf), MSG_DONTWAIT, reinterpret_cast<struct sockaddr*>(&from), &size);
++        if (got <= 0) {
++            return;
++        }
++        if (from.sll_pkttype == PACKET_OUTGOING) {
++            continue;
++        }
++        char name[IF_NAMESIZE];
++        if (!if_indextoname(static_cast<unsigned>(from.sll_ifindex), name) || isWifiInterface(name)) {
++            continue;
++        }
++        UdpView u;
++        if (!parseIpv4Udp(buf, static_cast<size_t>(got), u) || u.src != cluster_ || u.dport != kSdPort) {
++            continue;
++        }
++        uint16_t port = 0;
++        switch (readGuidanceOffer(u.data, u.len, cluster_, &port)) {
++            case kOffered:
++                port_ = port;
++                break;
++            case kWithdrawn:
++                port_ = 0;
++                break;
++            case kNoNews:
++                break;
++        }
++    }
++}
++
++}  // namespace kombi
++}  // namespace evo
+diff --git a/platform/kombi_offer.hpp b/platform/kombi_offer.hpp
+new file mode 100644
+index 0000000..cab7e65
+--- /dev/null
++++ b/platform/kombi_offer.hpp
+@@ -0,0 +1,68 @@
++// Copyright (c) 2026 Jiraiya43
++// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
++// Where the cluster's route-guidance service listens, as the cluster announces it (SOME/IP service discovery).
++
++// The head unit has no cluster port written anywhere: its programs learn it from the cluster's SOME/IP-SD offers
++// (sd-daemon, libSomeIP). The G20's cluster offers service 0xB006 instance 1 on TCP 160.48.199.96:30502 (car capture,
++// 03/11); an F44's serves on 32502 (#305). The arrows read the same offers, never send any SD message, and never take
++// UDP 30490 from sd-daemon: a read-only AF_PACKET copy of the datagrams the cluster sends to port 30490, as the touch
++// copy does for 30567.
++//
++// An offer counts only from the cluster's address, on a wired interface (never the car's Wi-Fi), arriving at the head
++// unit (not one it sends), with a TCP IPv4 endpoint at that same address. A stop offer forgets the port.
++#ifndef ENTRY_AAD_PLATFORM_KOMBI_OFFER_HPP
++#define ENTRY_AAD_PLATFORM_KOMBI_OFFER_HPP
++
++#include <stddef.h>
++#include <stdint.h>
++
++#include <string>
++
++namespace evo {
++namespace kombi {
++
++const uint16_t kSdPort = 30490;  // SOME/IP service discovery, the cluster's offers come from and to it
++
++// What one SD datagram says about the guidance service, no I/O.
++enum OfferNews {
++    kNoNews,     // nothing about it (another service, a find, a malformed or cut message)
++    kOffered,    // offered at a TCP endpoint of the cluster: *port
++    kWithdrawn,  // stop offer
++};
++// payload: the UDP payload (one or more SOME/IP messages); cluster: the cluster's IPv4 address, host order.
++// The last entry about the guidance service decides.
++OfferNews readGuidanceOffer(const uint8_t* payload, size_t size, uint32_t cluster, uint16_t* port);
++
++// The port the cluster last offered the guidance service on, 0 while none is known.
++class OfferSource {
++public:
++    virtual ~OfferSource() {}
++    // Reads what came in, waiting up to waitMs for a first datagram; never longer.
++    virtual uint16_t offeredPort(int waitMs) = 0;
++    // Why no offer can be read at all, empty when the offers are read.
++    virtual std::string unreadable() const = 0;
++};
++
++// The car's: the AF_PACKET copy. open() once; the worker thread alone calls offeredPort().
++class OfferTap : public OfferSource {
++public:
++    explicit OfferTap(const std::string& clusterAddress = "160.48.199.96");
++    ~OfferTap() override;
++    // False when the copy cannot be read (unreadable() says why); offeredPort() then stays 0.
++    bool open();
++    uint16_t offeredPort(int waitMs) override;
++    std::string unreadable() const override { return why_; }
++
++private:
++    void readQueued();
++
++    uint32_t cluster_;  // host order, 0 when the address is not IPv4
++    int fd_;
++    uint16_t port_;
++    std::string why_;
++};
++
++}  // namespace kombi
++}  // namespace evo
++
++#endif
